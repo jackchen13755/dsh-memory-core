@@ -1,5 +1,7 @@
 # Applied when a profile lists this bundle. The row mounts the plugin by package
 # name so Node resolves the installed code.
+# 读时折价（M2）：配置键是插件 config 的 recall.decayConfidence（默认 0 = 关闭；
+# >0 时按 (1-decay)^stale 折价参与排序，只改 score、不写库）。见 README「假开关已接线」表。
 - insert:
     - id: memory-core
       name: dsh-memory-core

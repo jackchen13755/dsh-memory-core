@@ -240,6 +240,7 @@ CLI：`mem todo list|add|done|update|remove|remind|stats|export`、`mem skill li
       statsDays: 7             # mem_status 召回质量的统计窗口（1–90 天）
       threshold: 0             # 候选集内相对分下限（hit.score / 候选集最高分）；0 = 不约束
       firstTurnBoost: false    # 会话首轮放宽 1 张卡片
+      decayConfidence: 0       # 读时折价（M2）：0 = 关闭；>0 = 按 (1−decay)^stale 折价参与排序，不写库
       evidence:                # 注意层级：evidence 是 recall 的子键（Recall 的配置形状）
         requireTwoChannel: false  # true = 只承认「两通道同时命中且含词法/稀疏」
     importance:
@@ -263,7 +264,11 @@ dsh-mem unquarantine --all   # 确认是误杀 → 一键解除
 | `recall.threshold` | **候选集内**相对分下限（分母 = 候选集的最高分）。它**只能裁剪尾部**：候选集里分数最高的那条相对分恒为 1.000，所以任何 ≤1 的值都不可能把候选砍空。绝对强度门在证据判定（`evaluateEvidence`），两道闸职责分开 | `0`（不约束） | 只接受 `(0,1]` 的有限数，其余（`>1`/负数/`NaN`/布尔/`null`）一律回落 `0` 并视为不约束 |
 | `recall.firstTurnBoost` | 会话**首轮**（turns ≤ 1）`maxCards + 1` | `false` | 只改上限，不动 400 token 预算 |
 | `recall.evidence.requireTwoChannel` | 开启后**只承认「两通道同时命中、且至少一条来自词法/稀疏」**；单通道的通道前 N 名 / bm25 相对分 / 实体精确命中全部作废 | `false` | 只影响"要不要注入"，**不影响召回排序** |
+| `recall.decayConfidence`（M2 新增，不是 P1-1 的历史假开关） | **读时折价**：命中排序时乘一个折价因子 `0.5 + (confOf(n) − 0.5) × (1 − decay) ^ stale`；`n = units.access_count`（证据量，只增不删）、`stale = floor((now − last_accessed ?? created_at) / 1 天)`（**推断口径**：本库没有轮次字段）。只改 `score`（沿用"近似平手才决定先后"的契约，`rrf` 差 > `tieEpsilon` 时折价不参与），**不改 rrf、不改保底席位、不写库** | `0`（关闭） | 夹到 `[0,1]`：`0` = 永不过期（`confNow ≡ confOf(n)`，浮点精确相等）、`1` = 一次 `stale` 即归中性；非有限值按 `0`；`n` 非法在纯函数里抛 `TypeError`，热路径先归一成 `0`。关闭时**评分与排序**与接线前逐位等价，**但命中对象多一个 `decay` 归因字段（恒 `null`）** |
 
+- **表里第四行是 M2 新增的键，不是"补接的历史假开关"**：它排在同表只为复用四列口径
+  （键 / 真实语义 / 默认 / 边界）。设计约束与实测差异（`stale` 只有天数推断口径、
+  折价只在近似平手时生效、`nextStale` 未接线）写在 `lib/decay-evidence.js` 与 `lib/recall.js` 的注释里。
 - **为什么「两通道」还要限定词法/稀疏**：真库实测 99.1% 的命中本来就 ≥2 通道（granularity/graph 太容易同时命中），
   只按"≥2 通道"的话这个开关在真实语料上是**恒真**的（40 条真实查询 0 条翻转）——那是另一种"假开关"。
 - **默认值全中性且被跨版本对照钉住**：`test/p11-cross-version.test.js` 用 `git show 45d1091:lib/inject.js`
