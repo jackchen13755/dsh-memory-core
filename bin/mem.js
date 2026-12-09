@@ -12,6 +12,7 @@
  *   dsh-mem unquarantine [--id <id[,id]>] [--all]   # 解除隔离（只隔离不删除的可逆出口）
  *   dsh-mem rescan [--dry-run] [--limit N]          # 存量补扫：对现有条目跑一遍分级
  *   dsh-mem channels [--limit 30]                   # 通道采样：谁在跑、谁一直静默跳过
+ *   dsh-mem remap-scope --map <旧cwd>=<新cwd> [--apply]  # 项目 scope 重映射
  *   dsh-mem sql "<query>"
  *
  * 通用参数：`--db <路径>` 覆盖默认库位置。
@@ -23,6 +24,7 @@ import { backupDaily, closeDb, latestBackup, migrate, openDb, quickCheck } from 
 import { importLegacy } from '../lib/legacy-import.js'
 import { backupDir, dataDir, dbPath as defaultDbPath, ensureDir, legacyMemoryDir, projectHash } from '../lib/paths.js'
 import { rescanUnits } from '../lib/rescan.js'
+import { applyRemapPlan, buildRemapPlan } from '../lib/scope-remap.js'
 import { diffSnapshot, exportSnapshot } from '../lib/snapshot.js'
 import { Store } from '../lib/store.js'
 import * as tokensModule from '../lib/tokens.js'
@@ -858,6 +860,253 @@ function cmdSync(args) {
   return 0
 }
 
+/**
+ * 项目 scope 重映射：把历史记忆从旧 cwd 的 scope 迁到新 cwd 的 scope。
+ *
+ * 默认 dry-run（只打印计划、不写库、不动文件），`--apply` 才执行，执行前自动备份。
+ * `--map` / `--scope` 可重复 —— parseArgs 对同名 flag 只保留最后一个，所以这里吃原始 argv。
+ */
+const REMAP_VALUE_FLAGS = new Set(['map', 'scope', 'db', 'memories', 'backup'])
+
+const REMAP_USAGE = `用法：dsh-mem remap-scope --map <旧cwd>=<新cwd> [--map …] [--scope <旧scope>=<新scope>] [--apply] [--json]
+
+把历史记忆从旧 cwd 的 scope 迁到新 cwd 的 scope（作用域 = project:sha1(cwd)[:12]）。
+默认 dry-run：只打印计划，不写库、不动文件。
+
+参数：
+  --map <旧cwd>=<新cwd>       可重复。cwd 映射；新 cwd 必须存在。
+  --scope <旧scope>=<新scope> 可重复。没有 cwd 的脏 scope（如 s360-mobile）用它。
+  --allow-rename              允许新旧目录名不同（默认拒绝，防止搬错项目）
+  --apply                     真的执行（写前自动备份 mem.db）
+  --db <路径>                 库文件（默认 $DSH_HOME/memory-core/mem.db）
+  --memories <目录>           Markdown 快照根（默认 $DSH_HOME/memories）
+  --backup <目录>             备份目录（默认 $DSH_HOME/memory-core/backups）
+  --json                      机读输出
+  -h, --help                  这段说明
+
+退出码：0 成功（或 dry-run 无问题）· 1 计划有 error / 执行失败 · 2 用法错误
+
+例：
+  # 1) 先看计划（不写库）
+  dsh-mem remap-scope --map /old/place/spms=/new/place/spms --allow-rename
+  # 2) 确认无误再执行（执行前自动备份）
+  dsh-mem remap-scope --map /old/place/spms=/new/place/spms --allow-rename --apply
+  # 3) 没有 cwd 的脏 scope，直接按 scope 迁
+  dsh-mem remap-scope --scope s360-mobile=project:71550a132dc4 --apply`
+
+function splitAssignment(text) {
+  const s = String(text ?? '')
+  const at = s.indexOf('=')
+  if (at <= 0 || at === s.length - 1) return null
+  return { old: s.slice(0, at), newPart: s.slice(at + 1) }
+}
+
+function parseRemapArgs(argv = []) {
+  const out = {
+    maps: [],
+    scopeMaps: [],
+    db: null,
+    memories: null,
+    backup: null,
+    apply: false,
+    allowRename: false,
+    json: false,
+    help: false,
+    errors: [],
+  }
+  for (let i = 0; i < argv.length; i += 1) {
+    const raw = String(argv[i])
+    if (raw === '-h') {
+      out.help = true
+      continue
+    }
+    if (!raw.startsWith('--')) {
+      out.errors.push(`多余的位置参数「${raw}」（本命令只吃 flag，例：--map <旧>=<新>）`)
+      continue
+    }
+    const eq = raw.indexOf('=')
+    const name = (eq === -1 ? raw.slice(2) : raw.slice(2, eq)).trim()
+    if (name === 'help') {
+      out.help = true
+      continue
+    }
+    if (name === 'apply') {
+      out.apply = true
+      continue
+    }
+    if (name === 'allow-rename') {
+      out.allowRename = true
+      continue
+    }
+    if (name === 'json') {
+      out.json = true
+      continue
+    }
+    if (!REMAP_VALUE_FLAGS.has(name)) {
+      out.errors.push(`未知参数 --${name}（dsh-mem remap-scope --help 看可用参数）`)
+      // 顺手吞掉它的值，免得再报一条"多余的位置参数"造成二次困惑
+      const next = argv[i + 1]
+      if (eq === -1 && next !== undefined && !String(next).startsWith('--')) i += 1
+      continue
+    }
+    let value = eq === -1 ? null : raw.slice(eq + 1)
+    if (value === null) {
+      const next = argv[i + 1]
+      if (next !== undefined && !String(next).startsWith('--')) {
+        value = String(next)
+        i += 1
+      }
+    }
+    if (value === null || value === '') {
+      out.errors.push(`--${name} 需要一个值（形如 --${name} <${name === 'map' ? '旧cwd>=<新cwd' : name === 'scope' ? '旧scope>=<新scope' : '值'}>）`)
+      continue
+    }
+    if (name === 'map' || name === 'scope') {
+      const split = splitAssignment(value)
+      if (!split) {
+        out.errors.push(`--${name} 的值要写成「旧=新」（got ${value}）`)
+        continue
+      }
+      if (name === 'map') out.maps.push({ oldCwd: split.old, newCwd: split.newPart })
+      else out.scopeMaps.push({ oldScope: split.old, newScope: split.newPart })
+      continue
+    }
+    out[name] = value
+  }
+  return out
+}
+
+function printRemapPlan({ plan, dbPath: path, memoriesDir, apply }) {
+  console.log(`库            ${path}`)
+  console.log(`记忆目录      ${memoriesDir}`)
+  console.log(`模式          ${apply ? 'apply（会写库，执行前自动备份）' : 'dry-run（只打印计划，加 --apply 才写）'}`)
+  if (plan.pairs.length === 0) console.log('映射          （无；用 --map <旧cwd>=<新cwd> 或 --scope <旧scope>=<新scope>）')
+  for (const p of plan.pairs) {
+    console.log(`映射          ${p.oldCwd ?? p.oldScope} → ${p.newCwd ?? p.newScope}`)
+    console.log(`  scope       ${p.oldScope} → ${p.newScope}`)
+    const bits = [`单元 ${p.units}`, `待办 ${p.todos}`, `会话 ${p.sessions}`, `建议 ${p.suggestions}`]
+    if (p.duplicates > 0) bits.push(`重复 ${p.duplicates}（同 content_hash+track 保留 updated_at 较新的一条）`)
+    console.log(`  将迁移      ${bits.join(' · ')}`)
+  }
+  for (const m of plan.markdown) {
+    const detail = m.files.length === 0 ? '（空目录，清理）' : m.files.map((f) => `${f.name}:${f.action === 'append' ? '追加' : '移动'}`).join(' ')
+    console.log(`Markdown      ${m.oldDir} → ${m.newDir}  ${detail}`)
+  }
+  const errs = plan.issues.filter((i) => i.level === 'error')
+  const warns = plan.issues.filter((i) => i.level === 'warn')
+  if (errs.length > 0) {
+    console.log('问题')
+    for (const i of errs) console.log(`  ✗ ${i.code}  ${i.message}`)
+  }
+  if (warns.length > 0) {
+    console.log('提醒')
+    for (const i of warns) console.log(`  ! ${i.code}  ${i.message}`)
+  }
+  if (plan.deletes.units.length > 0) {
+    const head = plan.deletes.units.slice(0, 6).join(', ')
+    console.log(`重复删除      ${plan.deletes.units.length} 条（${head}${plan.deletes.units.length > 6 ? ' …' : ''}）`)
+  }
+  const s = plan.summary
+  console.log(`合计          ${s.pairs} 条映射 · 单元 ${s.units} · 待办 ${s.todos} · 会话 ${s.sessions} · 建议 ${s.suggestions} · Markdown ${s.markdownFiles} 个文件`)
+  console.log('说明          changes.payload 不改写；units_fts 无需重建（完整说明见 --json 的 notes）')
+  if (!apply && errs.length === 0) console.log('提示          计划没问题；加 --apply 执行')
+}
+
+function printRemapResult({ plan, result, dbPath: path }) {
+  const a = result.applied
+  console.log(`库            ${path}`)
+  if (result.skipped) {
+    console.log(`结果          ${result.skipped === 'nothing-to-do' ? '没有可迁移的数据（旧 scope 已空）· 未写库（幂等）' : result.skipped}`)
+    return
+  }
+  console.log(`已迁移        单元 ${a.units} · 待办 ${a.todos} · 会话 ${a.sessions} · 项目 ${a.projects} · 建议 ${a.suggestions}`)
+  console.log(`重复删除      ${a.duplicateRowsDeleted} 条`)
+  console.log(`Markdown      处理 ${a.markdownMoved} 个文件${a.markdownAppended > 0 ? `（其中追加合并 ${a.markdownAppended}）` : ''}`)
+  console.log(`备份          ${result.backupPath ?? '（未备份）'}`)
+  const warns = [...plan.issues.filter((i) => i.level === 'warn'), ...(result.warnings ?? [])]
+  if (warns.length > 0) {
+    console.log('提醒')
+    for (const w of warns) console.log(`  ! ${w.code}  ${w.message}`)
+  }
+  for (const note of plan.notes ?? []) console.log(`说明          ${note}`)
+}
+
+// `args`（parseArgs 的产物）在这里用不上：它会把可重复的 --map/--scope 覆盖成最后一个，
+// 保留这个形参只为与 COMMANDS 的统一调用签名一致；真正的参数来自 rawArgv。
+function cmdRemapScope(args, rawArgv = null) {
+  const opts = parseRemapArgs(Array.isArray(rawArgv) ? rawArgv : [])
+  if (opts.help) {
+    console.log(REMAP_USAGE)
+    return 0
+  }
+  if (opts.errors.length > 0) {
+    for (const e of opts.errors) console.error(`✗ ${e}`)
+    console.error('用法：dsh-mem remap-scope --help')
+    return 2
+  }
+  const { db, path } = openAndMigrate({ db: opts.db })
+  const memoriesDir = opts.memories ? resolve(opts.memories) : legacyMemoryDir()
+  const plan = buildRemapPlan({
+    db,
+    mappings: opts.maps,
+    scopeMappings: opts.scopeMaps,
+    memoriesDir,
+    allowRename: opts.allowRename,
+    dbFile: path,
+  })
+  const errors = plan.issues.filter((i) => i.level === 'error')
+
+  if (!opts.apply) {
+    if (opts.json) console.log(JSON.stringify({ ok: errors.length === 0, dryRun: true, db: path, memoriesDir, plan }, null, 2))
+    else printRemapPlan({ plan, dbPath: path, memoriesDir, apply: false })
+    closeDb(db)
+    return errors.length > 0 ? 1 : 0
+  }
+
+  let result
+  try {
+    result = applyRemapPlan({
+      db,
+      plan,
+      // 备份目录跟着"被备份的那个库"走：--db 指到别处时不要把备份写进默认 $DSH_HOME 目录
+      backupDir: opts.backup ? resolve(opts.backup) : join(dirname(path), 'backups'),
+      now: new Date(),
+      dbFile: path,
+    })
+  } catch (error) {
+    if (opts.json) console.log(JSON.stringify({ ok: false, dryRun: false, db: path, memoriesDir, error: error.message }, null, 2))
+    else {
+      console.error(`✗ 未执行：${error.message}`)
+      for (const i of error.issues ?? []) console.error(`  · ${i.code}: ${i.message}`)
+    }
+    closeDb(db)
+    return 1
+  }
+  if (opts.json) {
+    console.log(
+      JSON.stringify(
+        {
+          ok: true,
+          dryRun: false,
+          db: path,
+          memoriesDir,
+          applied: result.applied,
+          backupPath: result.backupPath,
+          warnings: result.warnings,
+          skipped: result.skipped ?? null,
+          plan,
+        },
+        null,
+        2,
+      ),
+    )
+  } else {
+    printRemapResult({ plan, result, dbPath: path })
+  }
+  closeDb(db)
+  return 0
+}
+
 const COMMANDS = {
   sync: cmdSync,
   evolve: cmdEvolve,
@@ -871,6 +1120,7 @@ const COMMANDS = {
   unquarantine: cmdUnquarantine,
   rescan: cmdRescan,
   channels: cmdChannels,
+  'remap-scope': cmdRemapScope,
   restore: cmdRestore,
   search: cmdSearch,
   diag: cmdDiag,
@@ -894,7 +1144,9 @@ function main() {
     console.error(`未知命令：${cmd}`)
     return 2
   }
-  return handler(parseArgs(rest)) ?? 0
+  // 第二个参数是原始 argv：`parseArgs` 对同名 flag 只保留最后一个，可重复的
+  // `--map` / `--scope` 必须自己再解析一遍。
+  return handler(parseArgs(rest), rest) ?? 0
 }
 
 // async 子命令（如 evolve）返回 Promise：不能直接赋给 process.exitCode
