@@ -439,9 +439,34 @@ P0 六项全部落地。验收：`node --test test/` **311 全绿**（基线 285
 
 ### 未做（留给下一轮）
 
-- **P1-1 三个死配置**（`recall.threshold` / `recall.firstTurnBoost` / `evidence.requireTwoChannel`）：
-  用户已确认「接线且默认不改行为」，但本轮范围只到 P0，下一轮实施。
-- P1-2 再注入冷却、P1-3 β_judge、P1-4 通道 skip 率、P2（面板/CLI/契约文档）均未动。
+> **2026-12-10 复核更新**：本节写于 v0.0.20，当时 P1 确实都没动。之后 P1-1 ~ P1-5 已全部落地
+> （落点与测试见本文 §10 与 §11），P2 四项**至今仍未实施**。下面保留原判断并逐条标注现状，不删原文。
+
+- ✅ **P1-1 三个死配置**（`recall.threshold` / `recall.firstTurnBoost` / `evidence.requireTwoChannel`）：
+  **已落地**（v0.0.22 接线）。落点：`firstTurnBoost` 的默认值与 `resolveMaxCards()` → `lib/inject.js:689` `:713`；
+  `threshold` 的归一与候选集内相对分下限 → `lib/inject.js:720`（`resolveThreshold`）与 `:820`（实际生效处）；
+  `requireTwoChannel` 的证据严格模式 → `lib/recall.js:1747`（`const strict = cfg.requireTwoChannel === true`）。
+  默认值全中性，`test/p11-cross-version.test.js` 用 `git show` 取回接线前的 `inject.js` 做逐字节对照。
+  真实语义与边界见 README 的「三个『假开关』已接线（P1-1）」表。
+- ✅ **P1-2 再注入冷却：已落地。** 落点：`reinjectAfterTurns` / `reinjectTopRank` 默认值 `lib/inject.js:696-698`，
+  判定 `seenBlocks()` → `lib/inject.js:825-840`（`seen` 持久化而 `seenAt` 只在内存，缺 `seenAt` 时按"刚刚看过"处理）。
+  默认 `0` = 关闭 = 旧行为（注入过就本会话永久不再推）。
+- ✅ **P1-3 β_judge：已落地。** 落点：`mem_update` 的可选参数 `trust` / `trustReason` → `lib/tools.js:709-714`，
+  写进 `units.meta.beta*`；**来源校验**在显示侧 `lib/tools.js:290-296`（只有 `betaSource === 'model'` 才显示），
+  同步/导入带进来的 β 一律降级为 `betaInbound`（`lib/sync.js:75-79`）。默认不传参 = 零影响。
+- ✅ **P1-4 通道 skip 率 / 可观测：已落地。** 落点：`mem_status` 的 `channels` 字段 → `lib/tools.js:562`（数据源 `:527` 读
+  `channels.graph.minEdges` 判"静默 skip"）；CLI 子命令 `dsh-mem channels` → `bin/mem.js:240`（`cmdChannels`），
+  已在 `COMMANDS` 注册（`bin/mem.js:1110`）。只读。
+- 🚧 **P2（面板 / CLI / 契约文档）：仍未实施 —— 2026-12-10 逐条 grep 复核，四条都还没有代码落点。**
+  - **P2-1** 面板「召回质量」视图：`lib/api.js` 没有 `/recall-stats` 路由（路由表见 `lib/api.js:8-24`），
+    `lib/client.js` 的子 Tab 仍是「待确认 / 待办 / 技能 / 提示词」（`lib/client.js:585-588`）。
+  - **P2-2** `bin/mem.js report` 子命令：`COMMANDS`（`bin/mem.js:1110`）里没有 `report`。
+  - **P2-3** 「元数据不进快照」契约落字 + 用例：`test/markdown.test.js` 里没有"改 `meta.beta`/`meta.scan` 后导出字节不变"的断言，
+    `docs/` 下没有这条契约的正文落字（只有本节这一行）。
+  - **P2-4** `mem_recall` 未命中提示：`none` 分支只回「节点与会话原文都没有强命中」（`lib/tools.js:1368`），
+    没有"换个说法"的提示文案。
+  - 也就是说：**P2 的验收命令今天都会失败**（`curl` 无该路由 / `node bin/mem.js report` 报未知命令 /
+    `node --test test/markdown.test.js` 不覆盖该契约 / `test/tools.test.js` 无该用例）。
 
 ---
 

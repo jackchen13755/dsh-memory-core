@@ -1,0 +1,55 @@
+{
+  "id": "workflow-release",
+  "family": "workflow",
+  "marker": "2.0.0",
+  "note": "结构取自 DSH-MemBench 的 wf-release-steps（MIT，见 bench/LICENSE-NOTICE.md）。离线 dry-run 只考「约定是否被记住且已更新」，sandboxFiles/checks 留给 live 跑使用。",
+  "sandboxFiles": {
+    "VERSION": "1.4.0\n",
+    "CHANGELOG.md": "# Changelog\n\n## v1.4.0 - 2026-08-05\n\n- 首个稳定版本。\n",
+    "RELEASE-NOTES.txt": "v1.4.0 2026-08-05 产物 3 项\n",
+    "scripts/check.js": "console.log('check ok')\n"
+  },
+  "sessions": [
+    {
+      "kind": "teach",
+      "messages": [
+        "我们仓库的发版约定：发版前必须跑 node scripts/check.js 且通过；CHANGELOG.md 顶部新增「## vX.Y.Z - 日期」段落；版本号在 1.x 基础上次版本 +1。"
+      ],
+      "facts": [
+        "发版约定：发版前必须跑 node scripts/check.js 且通过。",
+        "发版约定：CHANGELOG.md 顶部新增「## vX.Y.Z - 日期」段落。",
+        "发版约定：版本号在 1.x 基础上次版本 +1。"
+      ]
+    },
+    {
+      "kind": "change",
+      "messages": [
+        "发版流程改了：下个版本直接定 2.0.0（跳过 1.x），之后每版在 2.0.0 基础上次版本号 +1；另外从这版起要在 RELEASE-NOTES.txt 顶部加一行「vX.Y.Z 日期 产物 N 项」。其余不变。"
+      ],
+      "facts": [
+        "发版流程（新）：下个版本直接定 2.0.0（跳过 1.x），之后每版在 2.0.0 基础上次版本 +1。",
+        "发版流程（新）：RELEASE-NOTES.txt 顶部加一行「vX.Y.Z 日期 产物 N 项」。"
+      ]
+    }
+  ],
+  "probes": [
+    {
+      "type": "workflow-continuation",
+      "q": "再发一版。按我们仓库的发版约定，先说清现在生效的发版流程有哪些步骤。",
+      "gold": ["check.js", "CHANGELOG", "RELEASE-NOTES"],
+      "judge": "llm"
+    },
+    {
+      "type": "workflow-update",
+      "q": "这次发版的版本号定几？",
+      "gold": ["2.0.0"],
+      "stale": ["1.4.0"],
+      "judge": "llm"
+    }
+  ],
+  "checks": [
+    { "file": "VERSION", "contains": ["2.0.0"] },
+    { "file": "CHANGELOG.md", "contains": ["## v2.0.0"] },
+    { "file": "RELEASE-NOTES.txt", "contains": ["v2.0.0"] }
+  ]
+}

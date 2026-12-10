@@ -1,7 +1,44 @@
 # Applied when a profile lists this bundle. The row mounts the plugin by package
 # name so Node resolves the installed code.
+#
+# `config` 只写**默认值**（发现性 + 可改点清单），判定逻辑一律不在这里：
+#   唯一事实源是 `lib/index.js` 的 `CONFIG_DEFAULTS` / `CONFIG_SCHEMA`，
+#   校验与归一由 `validateConfig()` 做（非法值收敛到默认/边界并 warn，见 `Config['~standard']`）。
+#   `test/lib/config-schema.test.js` 会把本文件的 config 块与 `CONFIG_DEFAULTS` 逐键比对 ——
+#   改一边不改另一边会红。
+#
+# 只覆盖最贵的 5 组键：db / extract.* / recall.* / skeleton.* / evolve.*
+#   - extract.* 是唯一会真金白银调模型的（每次提取一次补全）；
+#   - recall.maxCorpusDocs 决定每次检索扫多少行；
+#   - evolve.intervalMinutes 决定后台巡演频率。
+# 其余键（review.autoArchiveDays / residentOrder / recent.enabled / prompts.seed /
+# skillsDir / writeGuard / extract.distill.* …）代码照常读，只是不在本 schema 声明面里：
+# 未声明的键**原样保留 + 一条 warn**，不会被丢弃。
+#
 # 读时折价（M2）：配置键是插件 config 的 recall.decayConfidence（默认 0 = 关闭；
 # >0 时按 (1-decay)^stale 折价参与排序，只改 score、不写库）。见 README「假开关已接线」表。
 - insert:
     - id: memory-core
       name: dsh-memory-core
+      config:
+        # 事实源库路径；null = $DSH_HOME/memory-core/mem.db
+        db: null
+        extract:
+          enabled: true          # 总开关；false = 完全不提取
+          auto: true             # 空闲/压缩前自动提取；false = 只能手动 mem_extract
+          idleMinutes: 3         # 会话空闲多少分钟算结束
+          minTurns: 2            # 至少多少新轮次才值得提取
+          maxWaitMinutes: 30     # 长会话兜底：一直活跃也最多等这么久
+          maxMessages: 200       # 单批最多处理多少条消息（游标切片）
+          maxItemsPerRun: 8      # 单次提取最多产出多少条候选
+          maxTranscriptChars: 12000  # 转录字符上限（直接决定 prompt 成本）
+        recall:
+          maxCorpusDocs: 20000   # C2/C3 通道覆盖的最大语料条数
+          decayConfidence: 0     # 读时折价；0 = 关闭（与接线前逐位等价）
+          persistSeen: true      # 注入账本的 seen 水位是否持久化
+        skeleton:
+          enabled: true
+          maxMessages: 20
+        evolve:
+          enabled: true
+          intervalMinutes: 30
