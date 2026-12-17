@@ -7,11 +7,12 @@
 #   `test/lib/config-schema.test.js` 会把本文件的 config 块与 `CONFIG_DEFAULTS` 逐键比对 ——
 #   改一边不改另一边会红。
 #
-# 只覆盖最贵的 5 组键：db / extract.* / recall.* / skeleton.* / evolve.*
-#   - extract.* 是唯一会真金白银调模型的（每次提取一次补全）；
+# 只覆盖最贵的 6 组键：db / extract.* / recall.* / skeleton.* / evolve.* / review.*
+#   - extract.* 是提取调用（每次提取一次补全）；
+#   - review.* 控制后台质量评审（每次评审最多 gate + full 两次模型调用，受 dailyBudget 约束）；
 #   - recall.maxCorpusDocs 决定每次检索扫多少行；
 #   - evolve.intervalMinutes 决定后台巡演频率。
-# 其余键（review.autoArchiveDays / residentOrder / recent.enabled / prompts.seed /
+# 其余键（residentOrder / recent.enabled / prompts.seed /
 # skillsDir / writeGuard / extract.distill.* …）代码照常读，只是不在本 schema 声明面里：
 # 未声明的键**原样保留 + 一条 warn**，不会被丢弃。
 #
@@ -42,3 +43,11 @@
         evolve:
           enabled: true
           intervalMinutes: 30
+        review:
+          enabled: true           # 质量评审默认开启：只产生 pending 建议，任何模式都不改 units（人工批准才应用）
+          dryRun: true            # 安全声明：固定 suggest-only（任何取值都不自动应用）
+          dailyBudget: 20         # 每天最多真实 LLM 调用次数（gate/full 每次尝试都算）
+          batchSize: 8            # 单次巡演最多处理的候选数
+          staleDays: 30           # 时钟兜底重新评审间隔（天）
+          autoArchiveDays: 14     # 超期 pending 建议自动归档天数（0 = 不清扫）
+          allowModelDecide: false # 允许模型通过 mem_review 批准建议（默认仅人工）

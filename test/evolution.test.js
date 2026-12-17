@@ -4,8 +4,11 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import { closeDb, migrate, openDb } from '../lib/db.js'
-import { EVOLVE_DEFAULTS, WriteWatchdog, decay, reconcile, reinforce, reviveArchivedBoosted, runEvolution } from '../lib/evolution.js'
+import { EVOLVE_DEFAULTS, WriteWatchdog, abstractCluster, decay, reconcile, reinforce, reviveArchivedBoosted, runEvolution } from '../lib/evolution.js'
+import { drain, readOutbox } from '../lib/obsolete-notices.js'
+import { approveAbstractSuggestion } from '../lib/review.js'
 import { Store } from '../lib/store.js'
+import { archiveUnit, restoreUnit } from '../lib/unit-lifecycle.js'
 import { writeMemory } from '../lib/writer.js'
 import { Recall } from '../lib/recall.js'
 
@@ -458,4 +461,243 @@ test('图通道：关联边不足时明确跳过（不硬凑结果）', async ()
   const res = recall.search({ query: '记忆', k: 5 })
   assert.equal(res.channels.graph.skipped.includes('关联边不足'), true, JSON.stringify(res.channels.graph))
   cd(db)
+})
+
+// ---------------------------------------------------------------------------
+// P0-P2：corrects 保护 / reconcile lifecycle 接入 / restoreOverride / abstract 建议制 / review hook
+// ---------------------------------------------------------------------------
+
+test('衰减：被 active corrects 指向的目标 importance 仍衰减但不归档（correctsProtected）；更正源归档后恢复可归档', () => {
+  const { db, store } = fixture()
+  const target = store.insertUnit({ track: 'memory', scope: 'global', kind: 'fact', content: '被更正的旧事实：服务端口是 8080。' })
+  const source = store.insertUnit({
+    track: 'memory',
+    scope: 'global',
+    kind: 'rule',
+    content: '更正后的新规则：服务端口是 9090。',
+    correctsId: target.id,
+  })
+  const longAgo = Date.now() - 400 * 86400000
+  store.db
+    .prepare('UPDATE units SET importance = 0.5, access_count = 0, last_accessed = ?, updated_at = ?, created_at = ? WHERE id = ?')
+    .run(longAgo, longAgo, longAgo, target.id)
+
+  const first = decay({ store })
+  assert.equal(first.ok, true)
+  assert.equal(first.archived, 0, '被 active corrects 指向的目标本轮不得归档')
+  assert.equal(first.correctsProtected, 1, `报告应计入 correctsProtected：${JSON.stringify(first)}`)
+  const afterFirst = store.getUnit(target.id)
+  assert.equal(afterFirst.status, 'active')
+  assert.ok(Number(afterFirst.importance) < EVOLVE_DEFAULTS.archiveBelow, 'importance 仍照常衰减（排序自然靠后）')
+  assert.equal(readOutbox(store).length, 0, '只衰减不归档不应产生过时通告')
+
+  // 更正源归档后，目标不再受 active corrects 保护
+  assert.equal(archiveUnit({ store, id: source.id, reason: 'manual' }).ok, true)
+  drain(store)
+  const second = decay({ store })
+  assert.equal(second.ok, true)
+  assert.equal(second.archived, 1)
+  assert.equal(second.correctsProtected, 0)
+  assert.equal(store.getUnit(target.id).status, 'archived')
+  const outbox = readOutbox(store)
+  assert.equal(outbox.length, 1)
+  assert.equal(outbox[0].unitId, target.id)
+  assert.equal(outbox[0].reason, '已归档（衰减）')
+  const change = store.db
+    .prepare("SELECT payload FROM changes WHERE entity = 'unit' AND entity_id = ? AND op = 'status' ORDER BY seq DESC")
+    .get(target.id)
+  assert.equal(JSON.parse(change.payload).reason, 'decay', 'changes.reason 必须保持 decay 以兼容自愈判据')
+  closeDb(db)
+})
+
+test('调和：supersede 经过 lifecycle（changes/outbox/supersedes 边）；冲突建边后双方标 review dirty', () => {
+  const { db, store } = fixture()
+  const oldNode = store.insertUnit({ track: 'memory', scope: 'global', kind: 'env', content: '本机 node 版本是 v26，自带 node:sqlite 与 FTS5 能力。', createdAt: 1000 })
+  const newNode = store.insertUnit({ track: 'memory', scope: 'global', kind: 'env', content: '本机 node 版本是 v26，自带 node:sqlite 与 FTS5 能力！', createdAt: 2000 })
+  const portA = store.insertUnit({ track: 'memory', scope: 'global', kind: 'env', content: '服务端口是 8080，部署用 docker。', createdAt: 3000 })
+  const portB = store.insertUnit({ track: 'memory', scope: 'global', kind: 'env', content: '服务端口是 9090，部署用 docker。', createdAt: 4000 })
+
+  const res = reconcile({ store, config: { reconcileOverlap: 0.5 }, now: 5000 })
+  assert.equal(res.ok, true)
+  assert.equal(res.merged, 1)
+  assert.equal(res.conflicts, 1)
+
+  // supersede 走 lifecycle：状态 + 边 + changes + outbox
+  const oldRow = store.getUnit(oldNode.id)
+  assert.equal(oldRow.status, 'superseded')
+  assert.equal(oldRow.superseded_by, newNode.id)
+  assert.ok(store.db.prepare("SELECT 1 FROM edges WHERE from_id = ? AND to_id = ? AND kind = 'supersedes'").get(newNode.id, oldNode.id))
+  const change = JSON.parse(
+    store.db
+      .prepare("SELECT payload FROM changes WHERE entity = 'unit' AND entity_id = ? AND op = 'status' ORDER BY seq DESC")
+      .get(oldNode.id).payload,
+  )
+  assert.equal(change.reason, 'reconcile')
+  assert.equal(change.superseded_by, newNode.id)
+  const outbox = readOutbox(store)
+  assert.equal(outbox.length, 1, '只有被取代的旧条产生过时通告（冲突不产生）')
+  assert.equal(outbox[0].unitId, oldNode.id)
+  assert.equal(outbox[0].reason, '已被新版本取代')
+
+  // 冲突：双方保持 active、建 contradicts 边、双方 review_state 标 dirty(contradicts, now)
+  assert.equal(store.getUnit(portA.id).status, 'active')
+  assert.equal(store.getUnit(portB.id).status, 'active')
+  assert.ok(store.db.prepare("SELECT 1 FROM edges WHERE kind = 'contradicts'").get())
+  for (const id of [portA.id, portB.id]) {
+    const state = store.db.prepare('SELECT dirty_at, dirty_reason FROM review_state WHERE unit_id = ?').get(id)
+    assert.ok(state, `冲突方 ${id} 应有 review_state dirty 行`)
+    assert.equal(state.dirty_reason, 'contradicts')
+    assert.equal(Number(state.dirty_at), 5000)
+  }
+  assert.equal(store.db.prepare('SELECT COUNT(*) AS n FROM review_state').get().n, 2, '被取代的旧条不应被冲突标记')
+  closeDb(db)
+})
+
+test('restoreOverride：人工 restore 被取代旧条后，reconcile 跳过自动 supersede（旧条仍参与冲突检测）', () => {
+  const { db, store } = fixture()
+  const old = store.insertUnit({ track: 'memory', scope: 'global', kind: 'fact', content: '本机 node 版本是 v26，自带 node:sqlite 与 FTS5 能力。', createdAt: 1000 })
+  const newer = store.insertUnit({ track: 'memory', scope: 'global', kind: 'fact', content: '本机 node 版本是 v26，自带 node:sqlite 与 FTS5 能力！', createdAt: 2000 })
+  const first = reconcile({ store, config: { reconcileOverlap: 0.5 }, now: 3000 })
+  assert.equal(first.merged, 1, '前置：首轮 reconcile 把旧条 supersede')
+  assert.equal(store.getUnit(old.id).status, 'superseded')
+
+  const restored = restoreUnit({ store, id: old.id })
+  assert.equal(restored.ok, true)
+  assert.equal(store.getUnit(old.id).status, 'active')
+  assert.equal(store.getUnit(old.id).superseded_by, null)
+  const meta = JSON.parse(store.getUnit(old.id).meta ?? '{}')
+  assert.equal(meta.restoreOverride.successorId, newer.id)
+
+  const second = reconcile({ store, config: { reconcileOverlap: 0.5 }, now: 4000 })
+  assert.equal(second.ok, true)
+  assert.equal(second.merged, 0, '带 meta.restoreOverride 的 older 跳过自动 supersede')
+  assert.ok(second.restoreProtected >= 1, `报告应体现 restoreProtected：${JSON.stringify(second)}`)
+  assert.equal(store.getUnit(old.id).status, 'active', '不得被 reconcile 再次 supersede（防 ping-pong）')
+  closeDb(db)
+})
+
+test('abstract 建议制：默认关闭不调用 LLM；开启后只写 pending memory-abstract（units/边不变），同组不重复；批准后才插入抽象并退役源条', async () => {
+  const { db, store } = fixture()
+  const a = store.insertUnit({ track: 'memory', scope: 'global', kind: 'rule', content: '规则一：提交前必须跑 lint 与测试。' })
+  const b = store.insertUnit({ track: 'memory', scope: 'global', kind: 'rule', content: '规则二：提交信息使用中文描述。' })
+  let calls = 0
+  const abstractText = '抽象：本仓库开发提交统一先跑检查，再写中文提交信息。'
+  const llm = {
+    stream() {
+      calls += 1
+      return (async function* () {
+        yield { type: 'text-delta', text: JSON.stringify({ items: [{ content: abstractText, kind: 'rule' }] }) }
+      })()
+    },
+  }
+  const route = { provider: 'p', model: 'm' }
+
+  // 默认 llm.abstract=false：runEvolution 不调用 abstract、无 abstract step（review 关掉以隔离）
+  const disabledConfig = { ...EVOLVE_DEFAULTS, abstractClusterSize: 2, review: { enabled: false } }
+  const off = await runEvolution({ store, llm, route, config: disabledConfig })
+  assert.equal(calls, 0, 'llm.abstract 默认关时不得调用模型')
+  assert.ok(!off.steps.some((s) => s.step === 'abstract'), '默认关不应出现 abstract 步骤')
+  assert.ok(!off.steps.some((s) => s.step === 'review'), 'review.enabled=false 不 push review 步骤')
+
+  // 开启：只写 pending 建议，units 不新增、不建 derivedFrom 边
+  const onConfig = { ...EVOLVE_DEFAULTS, abstractClusterSize: 2, llm: { reconcile: false, abstract: true } }
+  const res = await abstractCluster({ store, llm, route, config: onConfig, now: 6000 })
+  assert.equal(res.ok, true)
+  assert.equal(res.step, 'abstract')
+  assert.equal(res.suggested, 1)
+  assert.equal(res.groups, 1)
+  assert.equal(calls, 1)
+  assert.equal(store.db.prepare('SELECT COUNT(*) AS n FROM units').get().n, 2, 'abstractCluster 不得直接 insertUnit')
+  assert.equal(store.db.prepare("SELECT COUNT(*) AS n FROM units WHERE kind = 'abstract'").get().n, 0)
+  assert.equal(store.db.prepare("SELECT COUNT(*) AS n FROM edges WHERE kind = 'derivedFrom'").get().n, 0, '建议阶段不得建 derivedFrom 边')
+  const suggestions = store.db.prepare("SELECT * FROM suggestions WHERE kind = 'memory-abstract'").all()
+  assert.equal(suggestions.length, 1)
+  assert.equal(suggestions[0].status, 'pending')
+  const payload = JSON.parse(suggestions[0].payload)
+  assert.equal(payload.content, abstractText)
+  assert.equal(payload.group, 'memory|global')
+  assert.equal(payload.sources.length, 2)
+  assert.deepEqual(payload.sources.map((s) => s.id).sort(), [a.id, b.id].sort())
+  for (const s of payload.sources) {
+    assert.equal(Number(s.version), 1)
+    assert.ok(typeof s.hash === 'string' && s.hash.length > 0, '建议 payload 必须带源条 version/hash')
+  }
+  assert.equal(store.getUnit(a.id).status, 'active', '源条在批准前保持 active')
+  assert.equal(store.getUnit(b.id).status, 'active')
+
+  // 同组已有 pending 建议：跳过，不再调用模型、不重复写
+  const again = await abstractCluster({ store, llm, route, config: onConfig, now: 7000 })
+  assert.equal(again.ok, true)
+  assert.equal(again.suggested, 0)
+  assert.equal(calls, 1, '已有 pending 同组建议应直接跳过（不烧模型）')
+  assert.equal(store.db.prepare("SELECT COUNT(*) AS n FROM suggestions WHERE kind = 'memory-abstract'").get().n, 1)
+
+  // 批准后：插入 abstract、源条 superseded、derivedFrom + supersedes 边、outbox 有源条
+  const approved = approveAbstractSuggestion({ store, id: suggestions[0].id, decidedBy: 'tester', now: 8000 })
+  assert.equal(approved.ok, true, `批准失败：${JSON.stringify(approved)}`)
+  const abstractId = approved.abstractId
+  const abstractRow = store.getUnit(abstractId)
+  assert.equal(abstractRow.kind, 'abstract')
+  assert.equal(abstractRow.status, 'active')
+  assert.equal(abstractRow.content, abstractText)
+  for (const sid of [a.id, b.id]) {
+    const src = store.getUnit(sid)
+    assert.equal(src.status, 'superseded')
+    assert.equal(src.superseded_by, abstractId)
+    assert.ok(store.db.prepare("SELECT 1 FROM edges WHERE from_id = ? AND to_id = ? AND kind = 'derivedFrom'").get(abstractId, sid))
+    assert.ok(store.db.prepare("SELECT 1 FROM edges WHERE from_id = ? AND to_id = ? AND kind = 'supersedes'").get(abstractId, sid))
+  }
+  const outbox = readOutbox(store)
+  assert.deepEqual(outbox.map((e) => e.unitId).sort(), [a.id, b.id].sort(), '源条退役必须进过时通告')
+  closeDb(db)
+})
+
+test('runEvolution review hook：enabled 无 llm/route push skipped:no-llm；有路由调 runReview；顺序 artifacts→review→abstract', async () => {
+  const { db, store } = fixture()
+  store.insertUnit({ track: 'memory', scope: 'global', kind: 'rule', content: '规则一：提交前必须跑 lint 与测试。' })
+  store.insertUnit({ track: 'memory', scope: 'global', kind: 'rule', content: '规则二：提交信息使用中文描述。' })
+
+  // disabled：不 push review 步骤
+  const disabled = await runEvolution({ store, config: { ...EVOLVE_DEFAULTS, review: { enabled: false } } })
+  assert.ok(!disabled.steps.some((s) => s.step === 'review'), 'enabled=false 时不 push review 步骤')
+
+  // enabled 但无 llm/route：明确 skipped:'no-llm'，不写任何 review 状态/建议
+  const skipped = await runEvolution({ store, review: { enabled: true } })
+  const skippedStep = skipped.steps.find((s) => s.step === 'review')
+  assert.deepEqual(skippedStep, { ok: true, step: 'review', skipped: 'no-llm' })
+  assert.equal(store.db.prepare("SELECT COUNT(*) AS n FROM suggestions WHERE kind = 'memory-review'").get().n, 0)
+  assert.equal(store.db.prepare('SELECT COUNT(*) AS n FROM review_state').get().n, 0, 'no-llm 跳过不得写库')
+
+  // 有路由：runReview 执行（gate skip 即可），且步骤顺序 artifacts → review → abstract
+  let calls = 0
+  const llm = {
+    stream() {
+      calls += 1
+      return (async function* () {
+        // 对 gate 是合法 skip；对 abstract 同样是合法 JSON（items 缺省 → 无抽象候选）
+        yield { type: 'text-delta', text: JSON.stringify({ decision: 'skip', reason: '没有明确可执行的提纯动作', items: [] }) }
+      })()
+    },
+  }
+  const route = { provider: 'p', model: 'm' }
+  const report = await runEvolution({
+    store,
+    llm,
+    route,
+    config: { ...EVOLVE_DEFAULTS, abstractClusterSize: 2, llm: { reconcile: false, abstract: true } },
+    review: { enabled: true, dailyBudget: 5, batchSize: 4 },
+    now: 9000,
+  })
+  const steps = report.steps.map((s) => s.step)
+  const reviewIdx = steps.indexOf('review')
+  const artifactIdx = steps.indexOf('artifacts')
+  const abstractIdx = steps.indexOf('abstract')
+  assert.ok(reviewIdx > artifactIdx, `review 应在 artifacts 之后：${JSON.stringify(steps)}`)
+  assert.ok(abstractIdx > reviewIdx, `abstract 应在 review 之后：${JSON.stringify(steps)}`)
+  const reviewStep = report.steps[reviewIdx]
+  assert.equal(reviewStep.ok, true, `review 步骤应成功：${JSON.stringify(reviewStep)}`)
+  assert.equal(reviewStep.mode, 'suggest-only')
+  assert.ok(calls >= 1, 'enabled 且有路由时必须真的调用模型')
+  assert.ok(store.db.prepare("SELECT COUNT(*) AS n FROM review_state WHERE gate_decision = 'skip'").get().n >= 1, 'gate skip 应写入 review_state')
+  closeDb(db)
 })

@@ -260,10 +260,15 @@ test('记忆：列表 / 详情 / 编辑 / 归档恢复 / 404', async () => {
   const updated = await h.call('POST', '/memory-core/api/memory/update', { id: unit.id, content: '新文案' })
   assert.equal(updated.json.ok, true)
   assert.equal(h.store.getUnit(unit.id).content, '新文案')
+  const withNotWhen = await h.call('POST', '/memory-core/api/memory/update', { id: unit.id, notWhen: '仅当旧版格式' })
+  assert.equal(withNotWhen.status, 200)
+  assert.equal(h.store.getUnit(unit.id).not_when, '仅当旧版格式')
 
   await h.call('POST', '/memory-core/api/memory/update', { id: unit.id, action: 'archive' })
   assert.equal(h.store.getUnit(unit.id).status, 'archived')
-  await h.call('POST', '/memory-core/api/memory/update', { id: unit.id, action: 'restore' })
+  const restored = await h.call('POST', '/memory-core/api/memory/update', { id: unit.id, action: 'restore' })
+  assert.equal(restored.json.ok, true)
+  assert.equal(restored.json.status, 'active')
   assert.equal(h.store.getUnit(unit.id).status, 'active')
 
   const missing = await h.call('GET', '/memory-core/api/memory/get?id=nope')

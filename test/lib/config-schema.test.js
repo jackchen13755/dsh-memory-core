@@ -38,7 +38,7 @@ test('空输入：{} / undefined / null 都得到完整默认值且**零告警**
     const { config, warnings } = norm(raw)
     assert.deepEqual(warnings, [], `空输入不应告警：${JSON.stringify(raw)}`)
     assert.equal(config.db, null)
-    for (const group of ['extract', 'recall', 'skeleton', 'evolve']) {
+    for (const group of ['extract', 'recall', 'skeleton', 'evolve', 'review']) {
       assert.deepEqual(config[group], { ...CONFIG_DEFAULTS[group] }, `${group} 默认值不一致`)
     }
   }
@@ -53,6 +53,10 @@ test('类型错：布尔/数字/字符串写错类型一律回落默认，并各
     ['recall.persistSeen', { recall: { persistSeen: 'true' } }, 'persistSeen', true],
     ['skeleton.enabled', { skeleton: { enabled: null } }, 'enabled', true],
     ['evolve.enabled', { evolve: { enabled: {} } }, 'enabled', true],
+    ['review.enabled', { review: { enabled: 'yes' } }, 'enabled', true],
+    ['review.dryRun', { review: { dryRun: 0 } }, 'dryRun', true],
+    ['review.allowModelDecide', { review: { allowModelDecide: 'false' } }, 'allowModelDecide', false],
+    ['review.dailyBudget', { review: { dailyBudget: 'abc' } }, 'dailyBudget', 20],
     ['recall.maxCorpusDocs', { recall: { maxCorpusDocs: 'abc' } }, 'maxCorpusDocs', 20000],
     ['extract.maxMessages', { extract: { maxMessages: NaN } }, 'maxMessages', 200],
     ['extract.idleMinutes', { extract: { idleMinutes: Infinity } }, 'idleMinutes', 3],
@@ -79,6 +83,7 @@ test('越界值：夹到边界（不是回默认），非整数的整数键取�
     recall: { maxCorpusDocs: 1e9, decayConfidence: 5 },
     evolve: { intervalMinutes: 0 },
     skeleton: { maxMessages: -3 },
+    review: { dailyBudget: 999, batchSize: 0, staleDays: 0, autoArchiveDays: -1 },
   })
   assert.equal(config.extract.minTurns, 1) // 下界
   assert.equal(config.extract.maxMessages, 4) // 3.7 → 4
@@ -88,17 +93,25 @@ test('越界值：夹到边界（不是回默认），非整数的整数键取�
   assert.equal(config.recall.decayConfidence, 1) // 上界（>1 会越权折价）
   assert.equal(config.evolve.intervalMinutes, 1) // 下界（0 会让巡演每次 tick 都跑）
   assert.equal(config.skeleton.maxMessages, 1) // 下界
+  assert.equal(config.review.dailyBudget, 200) // 上界
+  assert.equal(config.review.batchSize, 1) // 下界
+  assert.equal(config.review.staleDays, 1) // 下界
+  assert.equal(config.review.autoArchiveDays, 0) // 下界（0 = 不清扫）
   assert.ok(warnings.length >= 8, `每条越界都应有告警，实际 ${warnings.length}`)
   // 上下界闭合：合法边界值原样通过、不告警
-  const atBounds = norm({ recall: { decayConfidence: 0, maxCorpusDocs: 1 }, evolve: { intervalMinutes: 1440 } })
+  const atBounds = norm({
+    recall: { decayConfidence: 0, maxCorpusDocs: 1 },
+    evolve: { intervalMinutes: 1440 },
+    review: { dailyBudget: 0, batchSize: 1, staleDays: 365, autoArchiveDays: 0 },
+  })
   assert.deepEqual(atBounds.warnings, [], '边界值本身必须合法')
   assert.equal(atBounds.config.recall.decayConfidence, 0)
+  assert.equal(atBounds.config.review.dailyBudget, 0, 'dailyBudget=0 = 不发任何评审请求，必须原样通过')
 })
 
 test('未知键：**原样保留 + warn**，绝不丢弃（保留是刻意的，见 index.js 文件头第 2 条）', () => {
   const raw = {
-    // 顶层：代码真的在读、但不在 5 组声明面里的键
-    review: { autoArchiveDays: 3 },
+    // 顶层：代码真的在读、但不在 6 组声明面里的键
     residentOrder: 601,
     recent: { enabled: false },
     prompts: { seed: false },
@@ -109,7 +122,8 @@ test('未知键：**原样保留 + warn**，绝不丢弃（保留是刻意的，
     recall: { channels: { graph: { enabled: false } } },
   }
   const { config, warnings } = norm(raw)
-  assert.deepEqual(config.review, { autoArchiveDays: 3 })
+  // review 现在是第 6 组声明键：不再按「未声明键」原样保留，而是归一成补齐 7 个默认键的完整对象
+  assert.deepEqual(config.review, { ...CONFIG_DEFAULTS.review })
   assert.equal(config.residentOrder, 601)
   assert.deepEqual(config.recent, { enabled: false })
   assert.deepEqual(config.prompts, { seed: false })
@@ -118,11 +132,56 @@ test('未知键：**原样保留 + warn**，绝不丢弃（保留是刻意的，
   assert.deepEqual(config.extract.distill, { reasoningEffort: 'low', maxTokens: 900 })
   assert.deepEqual(config.recall.channels, { graph: { enabled: false } })
   // 每个未声明的键都点名告警（发现性：不静默）
-  for (const needle of ['`review`', '`residentOrder`', '`recent`', '`prompts`', '`skillsDir`', '`writeGuard`', '`extract.distill`', '`recall.channels`']) {
+  for (const needle of ['`residentOrder`', '`recent`', '`prompts`', '`skillsDir`', '`writeGuard`', '`extract.distill`', '`recall.channels`']) {
     assert.ok(warnings.some((w) => w.includes(needle)), `未对 ${needle} 告警：${JSON.stringify(warnings)}`)
   }
+  assert.ok(!warnings.some((w) => w.includes('`review`')), `review 已声明，不应再被告警：${JSON.stringify(warnings)}`)
   // 声明键仍按规则归一（未被"保留"逻辑吞掉）
   assert.equal(config.extract.enabled, true)
+})
+
+test('review 组声明：默认值、逐字段类型/边界、部分配置补齐（第 6 组键）', () => {
+  // 默认值（lead 决定：默认开启，但只产生 pending 建议；任何模式都不改 units）
+  assert.deepEqual(CONFIG_DEFAULTS.review, {
+    enabled: true,
+    dryRun: true,
+    dailyBudget: 20,
+    batchSize: 8,
+    staleDays: 30,
+    autoArchiveDays: 14,
+    allowModelDecide: false,
+  })
+  assert.ok(CONFIG_SCHEMA.review, 'review 必须已声明为第 6 组键')
+  assert.deepEqual(Object.keys(CONFIG_SCHEMA.review.fields).sort(), Object.keys(CONFIG_DEFAULTS.review).sort(), 'schema 字段与默认值键集必须一致')
+  for (const [field, spec] of Object.entries(CONFIG_SCHEMA.review.fields)) {
+    assert.equal(spec.default, CONFIG_DEFAULTS.review[field], `review.${field} 的 schema default 与 CONFIG_DEFAULTS 不一致`)
+  }
+  assert.equal(CONFIG_SCHEMA.review.fields.dailyBudget.min, 0)
+  assert.equal(CONFIG_SCHEMA.review.fields.dailyBudget.max, 200)
+  assert.equal(CONFIG_SCHEMA.review.fields.batchSize.min, 1)
+  assert.equal(CONFIG_SCHEMA.review.fields.batchSize.max, 50)
+  assert.equal(CONFIG_SCHEMA.review.fields.staleDays.min, 1)
+  assert.equal(CONFIG_SCHEMA.review.fields.staleDays.max, 365)
+  assert.equal(CONFIG_SCHEMA.review.fields.autoArchiveDays.min, 0)
+  assert.equal(CONFIG_SCHEMA.review.fields.autoArchiveDays.max, 365)
+
+  // 部分配置：补齐全 7 键、不告警、不改其它组
+  const partial = norm({ review: { autoArchiveDays: 3 } })
+  assert.deepEqual(partial.warnings, [])
+  assert.deepEqual(partial.config.review, { ...CONFIG_DEFAULTS.review, autoArchiveDays: 3 })
+  // 显式关闭评审：enabled 原样通过（用户可 opt-out）
+  const off = norm({ review: { enabled: false } })
+  assert.deepEqual(off.warnings, [])
+  assert.equal(off.config.review.enabled, false)
+  // 非整数/越界收敛
+  const raw = norm({ review: { dailyBudget: 1.6, batchSize: 100 } })
+  assert.equal(raw.config.review.dailyBudget, 2)
+  assert.equal(raw.config.review.batchSize, 50)
+  assert.equal(raw.warnings.length, 2)
+  // 整组类型错：回落整组默认 + 1 条告警
+  const bad = norm({ review: 'on' })
+  assert.deepEqual(bad.config.review, { ...CONFIG_DEFAULTS.review })
+  assert.equal(bad.warnings.length, 1)
 })
 
 test('归一幂等：合法配置再归一一次 → 逐键相等且**不再出现归一告警**（否则每次启动都刷 warn）', () => {
@@ -138,9 +197,10 @@ test('归一幂等：合法配置再归一一次 → 逐键相等且**不再出�
   assert.deepEqual(again.config, withExtra.config)
   assert.deepEqual(
     again.warnings.map((w) => w.replace(/^.*`([^`]+)`.*$/, '$1')).sort(),
-    ['extract.distill', 'review'],
+    ['extract.distill'],
     `第二轮只该剩未声明键的告警：${JSON.stringify(again.warnings)}`,
   )
+  assert.equal(withExtra.config.review.autoArchiveDays, 7, 'review 是声明组：部分字段要保留并补齐默认')
 })
 
 test('原型污染面：`__proto__` / `constructor` / `prototype` 被丢弃并告警（配置来自 JSON 反序列化）', () => {
@@ -295,9 +355,9 @@ test('T3：新库不再创建 vectors（DDL 已从 V1 删除）', () => {
   closeDb(db)
 })
 
-test('T3：老库（v5 + 残留 vectors 表）再启动不炸，表原样留着、数据不丢、版本不跳', () => {
+test('T3：老库（v6 + 残留 vectors 表）再启动不炸，表原样留着、数据不丢、版本不跳', () => {
   const path = tmpDbPath('t3-legacy')
-  // ① 造一个"改造前的老库"：跑完 v5 迁移，再手动补上老版本会建的 vectors 空表
+  // ① 造一个"老库"：跑完最新（v6）迁移，再手动补上老版本会建的 vectors 空表
   let db = openDb(path)
   migrate(db)
   db.exec(`CREATE TABLE vectors (id TEXT NOT NULL, embedder_id TEXT NOT NULL, dim INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY (id, embedder_id))`)
@@ -307,7 +367,7 @@ test('T3：老库（v5 + 残留 vectors 表）再启动不炸，表原样留着�
   // ② 新版本启动路径：openDb + migrate（这就是 index.js 的 openStore 干的事）
   db = openDb(path)
   const res = migrate(db) // 不抛就是核心断言
-  assert.equal(res.applied, 0, '已是 v5，不应重放任何迁移')
+  assert.equal(res.applied, 0, '已是最新（v6），不应重放任何迁移')
   assert.equal(res.from, res.to)
   assert.equal(currentVersion(db), SCHEMA_VERSION)
   const vectors = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'vectors'").all()
@@ -322,13 +382,14 @@ test('T3：老库（v5 + 残留 vectors 表）再启动不炸，表原样留着�
   closeDb(db)
 })
 
-test('T3：SCHEMA_VERSION 保持 5（升它会让 scripts/verify-features.mjs 的硬断言变红）', () => {
-  // 这条不是"不许演进"，而是把跨文件耦合摆在明面上：
-  // verify-features.mjs 断言 schema_version === 5（临时库 assert + 真实库快照），
-  // 真要做 v6，请同时改那条验收命令，而不是让验收在别人手里无声变红。
-  assert.equal(SCHEMA_VERSION, 5)
+test('T3：SCHEMA_VERSION === 6（verify-features 的临时库硬断言与真实库期望必须同进退）', () => {
+  // schemas v6（记忆提纯 P0–P2）：新增 units.not_when / units.corrects_id / review_state 表。
+  // 临时库功能自检里硬断言 v === 6；真实库只读快照的期望版本从 SCHEMA_VERSION 取值（低于期望只告警）。
+  assert.equal(SCHEMA_VERSION, 6)
   const verifySrc = readFileSync(join(ROOT, 'scripts/verify-features.mjs'), 'utf8')
-  assert.match(verifySrc, /v === 5|=== '5'|String\(snap\.schemaVersion\) === '5'/, 'verify-features 仍在硬断言 5 —— 两者必须同进退')
+  assert.match(verifySrc, /v === 6/, 'verify-features 的临时库断言必须硬断言 6 —— 两者必须同进退')
+  assert.match(verifySrc, /SCHEMA_VERSION === 6/, 'verify-features 必须断言 SCHEMA_VERSION === 6')
+  assert.match(verifySrc, /const expectedSchema = SCHEMA_VERSION/, '真实库快照期望版本必须跟 SCHEMA_VERSION 同源')
 })
 
 // ───────── F9：同一次加载里未声明键只该告警一次（两路 warn = 预算被吃一半）────
@@ -361,9 +422,9 @@ function fakeApplyCtx() {
   return { ctx, disposers }
 }
 
-test('F9：{review:{}, residentOrder:[]} 过完整链路（resolveConfig → apply）后每键只告警 1 次', () => {
+test('F9：{residentOrder:[], recent:{}} 过完整链路（resolveConfig → apply）后每键只告警 1 次', () => {
   const dbFile = join(mkdtempSync(join(tmpdir(), 'memcore-f9-')), 'mem.db')
-  const raw = { db: dbFile, review: {}, residentOrder: [] }
+  const raw = { db: dbFile, residentOrder: [], recent: {} }
 
   // 告警捕获必须**覆盖整条链路**：只在 apply 那一段捕获的话，声明面重复告警会藏在捕获窗口之外，
   // 反而让这条断言失去判别力（实测：mutant 能在那种写法下漏过）。
@@ -379,8 +440,9 @@ test('F9：{review:{}, residentOrder:[]} 过完整链路（resolveConfig → app
     assert.deepEqual(warns, [], `声明面必须是纯的、不许告警（可能被宿主反复调用）：${warns.join(' | ')}`)
 
     // 归一语义不变：未声明键原样保留、声明键补默认
-    assert.deepEqual(resolved.review, {}, '未声明键必须原样保留（不许因为去重告警而丢掉它）')
+    assert.deepEqual(resolved.review, { ...CONFIG_DEFAULTS.review }, 'review 是声明组，必须补齐 7 个默认键')
     assert.deepEqual(resolved.residentOrder, [])
+    assert.deepEqual(resolved.recent, {}, '未声明键必须原样保留（不许因为去重告警而丢掉它）')
     assert.equal(resolved.extract.maxMessages, CONFIG_DEFAULTS.extract.maxMessages)
     assert.equal(resolved.db, dbFile)
 
@@ -397,8 +459,9 @@ test('F9：{review:{}, residentOrder:[]} 过完整链路（resolveConfig → app
     }
   }
 
-  for (const key of ['review', 'residentOrder']) {
+  for (const key of ['residentOrder', 'recent']) {
     const hits = warns.filter((w) => w.includes(`\`${key}\``))
     assert.equal(hits.length, 1, `未声明键 ${key} 应恰好 1 条告警，实际 ${hits.length} 条；全部告警：${warns.join(' | ')}`)
   }
+  assert.equal(warns.filter((w) => w.includes('`review`')).length, 0, `review 已声明，不应告警：${warns.join(' | ')}`)
 })

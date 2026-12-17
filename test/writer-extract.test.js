@@ -151,6 +151,9 @@ test('提取：JSON 解析容忍围栏与前后废话，坏条目丢弃', () => 
   assert.equal(parsed.items[0].track, 'memory')
   assert.equal(parsed.items[2].track, 'project')
   assert.equal(parsed.items[2].kind, 'progress')
+  assert.equal(parsed.items[0].notWhen, null, '抽取产物带 notWhen（缺省 null）')
+  assert.equal(parsed.items[0].corrects, null, '抽取产物带 corrects（缺省 null）')
+  assert.ok(buildExtractRequest({ transcript: 'x' }).system.includes('notWhen'))
 })
 
 test('callExtractLlm：只取 text-delta（跳过 reasoning），且显式传推理档位', async () => {

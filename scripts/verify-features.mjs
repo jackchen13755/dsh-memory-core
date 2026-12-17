@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 /**
- * 新功能自检（v0.0.16–v0.0.18）：一条命令验证五项能力是否真的生效。
+ * 新功能自检（v0.0.16–v0.0.18 起步；v0.0.30 增补 schema v6 与 lifecycle/obsolete 生产端冒烟）：
+ * 一条命令验证各项能力是否真的生效。
  *
  *   node scripts/verify-features.mjs            # 功能自检 + 真实库快照
  *   node scripts/verify-features.mjs --live-only # 只看真实库现状，不跑功能自检
@@ -23,7 +24,10 @@ import { EVOLVE_DEFAULTS, reinforce, runEvolution } from '../lib/evolution.js'
 import { renderSkeletonSection } from '../lib/inject.js'
 import { extractNodes, loadNodes, upsertNodes, MAX_CONSTRAINTS } from '../lib/skeleton.js'
 import { classifyText } from '../lib/skeleton.js'
+import { SCHEMA_VERSION } from '../lib/schema.js'
 import { Store } from '../lib/store.js'
+import { drain, readOutbox } from '../lib/obsolete-notices.js'
+import { archiveUnit } from '../lib/unit-lifecycle.js'
 import { buildTools } from '../lib/tools.js'
 import { Recall } from '../lib/recall.js'
 import { sweepSuggestions } from '../lib/writer.js'
@@ -67,22 +71,45 @@ function tmpFixture() {
 // 一、功能自检（在临时库上跑真实路径）
 // ─────────────────────────────────────────────────────────────
 if (!liveOnly) {
-  check('schema v5：nodes / node_edges 表与 suggestions.support 列', () => {
+  check('schema v6：nodes / node_edges / review_state 表与 suggestions.support / units.not_when / units.corrects_id 列', () => {
     const { db } = tmpFixture()
     const v = currentVersion(db)
-    assert(v === 5, `schema_version 应为 5，实际 ${v}`)
+    assert(SCHEMA_VERSION === 6, `SCHEMA_VERSION 应为 6，实际 ${SCHEMA_VERSION}`)
+    assert(v === 6, `schema_version 应为 6，实际 ${v}`)
     const tables = db
-      .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('nodes','node_edges')")
+      .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('nodes','node_edges','review_state')")
       .all()
       .map((r) => r.name)
-    assert(tables.length === 2, `缺表：${JSON.stringify(tables)}`)
+    assert(tables.length === 3, `缺表：${JSON.stringify(tables)}`)
     const cols = db
       .prepare('PRAGMA table_info(suggestions)')
       .all()
       .map((c) => c.name)
     assert(cols.includes('support') && cols.includes('last_seen_at'), 'suggestions 缺 support/last_seen_at')
+    const unitCols = db
+      .prepare('PRAGMA table_info(units)')
+      .all()
+      .map((c) => c.name)
+    assert(unitCols.includes('not_when') && unitCols.includes('corrects_id'), 'units 缺 not_when/corrects_id')
     closeDb(db)
-    return 'v5 / 2 表 / 2 列'
+    return 'v6 / 3 表 / 4 列'
+  })
+
+  await checkAsync('过时通告生产端：archiveUnit → outbox 入队 → drain 消费（临时库）', async () => {
+    const { db, store } = tmpFixture()
+    const u = store.insertUnit({ track: 'project', scope: 'project:verify', kind: 'fact', content: '将被归档的验收冒烟条目。' })
+    const res = await archiveUnit({ store, id: u.id, reason: 'verify-smoke', source: 'user', noticeReason: '已归档（验收冒烟）' })
+    assert(res?.ok !== false, `archiveUnit 失败：${JSON.stringify(res)}`)
+    assert(store.getUnit(u.id).status === 'archived', `archiveUnit 后应为 archived，实际 ${store.getUnit(u.id).status}`)
+    const outbox = readOutbox(store)
+    const entry = outbox.find((x) => x.unitId === u.id)
+    assert(entry, `outbox 应含该条目的过时通告：${JSON.stringify(outbox)}`)
+    assert(typeof entry.reason === 'string' && entry.reason.length > 0, '过时通告应带短句 reason')
+    const drained = drain(store, 'verify-session')
+    assert(drained.count >= 1 && drained.items.some((x) => x.unitId === u.id), `drain 应消费该通告：${JSON.stringify(drained)}`)
+    assert(readOutbox(store).length === 0, 'drain 后 outbox 应为空')
+    closeDb(db)
+    return 'archived / outbox 1 条 / drain 清空'
   })
 
   check('会话骨架：机械抽取 → 落库 → 确定性投影', () => {
@@ -325,9 +352,19 @@ if (snap.error) {
   console.log(`! ${snap.error}`)
 } else {
   console.log(`库：${snap.path}`)
-  const schemaOk = String(snap.schemaVersion) === '5'
-  console.log(`schema_version：${snap.schemaVersion}  ${schemaOk ? '✓' : '✗ 期望 5'}`)
-  if (!schemaOk) failed += 1
+  // 临时库上的 v6 断言是严格的（见上方功能自检）；真实库这里只读快照：
+  // 插件下次启动才会把真实库迁移到 v6，本脚本不写真实库，所以「真实库版本低于期望」只告警、不计失败；
+  // 版本高于期望（代码落后于库）才计失败 —— 那才是需要立刻处理的不兼容。
+  const expectedSchema = SCHEMA_VERSION
+  const liveVer = Number(snap.schemaVersion)
+  if (String(snap.schemaVersion) === String(expectedSchema)) {
+    console.log(`schema_version：${snap.schemaVersion}  ✓`)
+  } else if (Number.isFinite(liveVer) && liveVer < expectedSchema) {
+    console.log(`schema_version：${snap.schemaVersion}  ⚠ 低于期望的 ${expectedSchema}（真实库尚未迁移：插件下次启动会自动迁移；只读快照不写库、不计失败）`)
+  } else {
+    console.log(`schema_version：${snap.schemaVersion}  ✗ 期望 ${expectedSchema}`)
+    failed += 1
+  }
   console.log(`会话骨架：${snap.nodes ?? '无表'} 个节点 · pin ${snap.pinned ?? '-'} · ${JSON.stringify(snap.nodesByKind)}`)
   if (snap.redundantPrefix) {
     console.log(`  ⚠ 发现 ${snap.redundantPrefix} 个带类型前缀的节点 —— 可能是自反馈残留（v0.0.18 已修，建议清库重抽）`)

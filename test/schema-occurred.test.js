@@ -54,9 +54,9 @@ test('v4 迁移：v3 老库升级后新增 occurred_at 列与 units_occurred 索
     const res = migrate(db)
     assert.equal(res.from, 3)
     assert.equal(res.to, SCHEMA_VERSION)
-    assert.equal(res.applied, 2, 'v3 老库一次升到当前版本：v4 时间维度 + v5 会话骨架')
+    assert.equal(res.applied, 3, 'v3 老库一次升到当前版本：v4 时间维度 + v5 会话骨架 + v6 提纯字段/评审状态')
     assert.equal(res.target, SCHEMA_VERSION)
-    assert.equal(SCHEMA_VERSION, 5, 'SCHEMA_VERSION 必须同步递增')
+    assert.equal(SCHEMA_VERSION, 6, 'SCHEMA_VERSION 必须同步递增')
 
     // 列：INTEGER、可 NULL
     const cols = db.prepare('PRAGMA table_info(units)').all()
@@ -124,6 +124,227 @@ test('v4 迁移不影响既有查询：Store 读写照常，occurred_at 可空�
     // 索引可用（EXPLAIN 不报错的轻量证据：按 occurred_at 过滤能返回结果）
     const byTime = db.prepare('SELECT id FROM units WHERE occurred_at = ?').all(DATE_ONLY_MS)
     assert.deepEqual(byTime.map((r) => r.id), ['u-2'])
+  } finally {
+    closeDb(db)
+  }
+})
+
+test('v6 迁移：v5 老库升级新增 not_when/corrects_id/review_state 与索引，旧条目为 NULL、数据不丢，重复 migrate 幂等', () => {
+  const db = tmpDb()
+  try {
+    migrateUpTo(db, 5)
+    assert.equal(currentVersion(db), 5, '前置：老库停在 v5')
+    insertLegacyUnit(db)
+    const beforeCols = db.prepare('PRAGMA table_info(units)').all().map((c) => c.name)
+    assert.ok(!beforeCols.includes('not_when') && !beforeCols.includes('corrects_id'), '前置：v5 还没有 v6 列')
+
+    const res = migrate(db)
+    assert.equal(res.from, 5)
+    assert.equal(res.to, SCHEMA_VERSION)
+    assert.equal(res.applied, 1, 'v5 老库只需应用 v6 一步')
+    assert.equal(SCHEMA_VERSION, 6, 'SCHEMA_VERSION 必须为 6')
+
+    // units 新列：TEXT、可 NULL、各只一列
+    const cols = db.prepare('PRAGMA table_info(units)').all()
+    for (const name of ['not_when', 'corrects_id']) {
+      const matches = cols.filter((c) => c.name === name)
+      assert.equal(matches.length, 1, `units.${name} 应恰好一列`)
+      assert.equal(String(matches[0].type).toUpperCase(), 'TEXT', `units.${name} 必须是 TEXT`)
+      assert.equal(Number(matches[0].notnull), 0, `units.${name} 必须可 NULL`)
+    }
+    const unitIndexes = db.prepare('PRAGMA index_list(units)').all().map((r) => r.name)
+    assert.ok(unitIndexes.includes('units_corrects'), `缺少 units_corrects 索引（现有：${unitIndexes.join(',')}）`)
+    assert.deepEqual(db.prepare('PRAGMA index_info(units_corrects)').all().map((r) => r.name), ['corrects_id'])
+
+    // review_state 表与两个索引
+    const table = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'review_state'").get()
+    assert.ok(table, 'review_state 表必须存在')
+    const reviewCols = db.prepare('PRAGMA table_info(review_state)').all().map((c) => c.name)
+    for (const name of [
+      'unit_id',
+      'reviewed_hash',
+      'last_verdict',
+      'keep_streak',
+      'reviewed_at',
+      'next_due_at',
+      'gate_hash',
+      'gate_at',
+      'gate_decision',
+      'dirty_at',
+      'dirty_reason',
+      'failed_attempts',
+      'last_error',
+      'last_suggestion_id',
+      'updated_at',
+    ]) {
+      assert.ok(reviewCols.includes(name), `review_state.${name} 列必须存在（现有：${reviewCols.join(',')}）`)
+    }
+    const reviewIndexes = db.prepare('PRAGMA index_list(review_state)').all().map((r) => r.name)
+    assert.ok(reviewIndexes.includes('review_state_due'), '缺少 review_state_due 索引')
+    assert.ok(reviewIndexes.includes('review_state_dirty'), '缺少 review_state_dirty 索引')
+    assert.deepEqual(db.prepare('PRAGMA index_info(review_state_due)').all().map((r) => r.name), ['next_due_at'])
+    assert.deepEqual(db.prepare('PRAGMA index_info(review_state_dirty)').all().map((r) => r.name), ['dirty_at'])
+
+    // 老数据原样保留、新列为 NULL、新表为空
+    const rows = db.prepare('SELECT id, content, not_when, corrects_id FROM units').all()
+    assert.equal(rows.length, 1)
+    assert.equal(rows[0].id, 'u-legacy')
+    assert.equal(rows[0].content, '升级前写入的既有条目 u-legacy')
+    assert.equal(rows[0].not_when, null)
+    assert.equal(rows[0].corrects_id, null)
+    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM review_state').get().n, 0)
+
+    // 重复 migrate 幂等
+    const again = migrate(db)
+    assert.equal(again.applied, 0, 'v6 之后重复 migrate 不应再应用迁移')
+    assert.equal(again.to, 6)
+    const colsAfter = db.prepare('PRAGMA table_info(units)').all().filter((c) => c.name === 'not_when' || c.name === 'corrects_id')
+    assert.equal(colsAfter.length, 2, '重复迁移不得把列加两次')
+    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM units').get().n, 1, '重复迁移不得丢数据')
+    assert.equal(quickCheck(db).ok, true)
+  } finally {
+    closeDb(db)
+  }
+})
+
+test('v6 Store 读写：insertUnit 落 not_when/corrects_id；updateUnit undefined=不变、null=清，支持 scope/supersededBy，history 留旧值', () => {
+  const db = tmpDb()
+  try {
+    migrate(db)
+    const store = new Store(db)
+    const a = store.insertUnit({
+      track: 'memory',
+      scope: 'global',
+      kind: 'rule',
+      content: '带不适用条件与更正目标的条目。',
+      meta: { tag: 'keep' },
+      notWhen: '  仅当离线时  ',
+      correctsId: ' old-123 ',
+    })
+    assert.equal(a.inserted, true)
+    const rowA = store.getUnit(a.id)
+    assert.equal(rowA.not_when, '仅当离线时', 'notWhen 应 trim 后落库')
+    assert.equal(rowA.corrects_id, 'old-123', 'correctsId 应 trim 后落库')
+
+    // 空串/空白 → NULL
+    const b = store.insertUnit({ track: 'memory', scope: 'global', kind: 'fact', content: '空字符串新列应归一成 NULL。', notWhen: '   ', correctsId: '' })
+    assert.equal(store.getUnit(b.id).not_when, null)
+    assert.equal(store.getUnit(b.id).corrects_id, null)
+
+    // updateUnit 缺省：两列保持不变，version++，旧正文进 history
+    const edit1 = store.updateUnit(a.id, { content: '第一轮编辑后的正文。', reason: 'edit' })
+    assert.equal(edit1.ok, true)
+    assert.equal(edit1.version, 2)
+    const rowAfter1 = store.getUnit(a.id)
+    assert.equal(rowAfter1.not_when, '仅当离线时', 'notWhen undefined = 不变')
+    assert.equal(rowAfter1.corrects_id, 'old-123', 'correctsId undefined = 不变')
+    assert.deepEqual(JSON.parse(rowAfter1.meta), { tag: 'keep' }, 'meta undefined = 不变')
+    const hist1 = db.prepare('SELECT content, meta FROM unit_history WHERE id = ? AND version = 1').get(a.id)
+    assert.equal(hist1.content, '带不适用条件与更正目标的条目。')
+
+    // 显式 null 清空 notWhen/correctsId；scope/supersededBy/status 可改
+    const edit2 = store.updateUnit(a.id, {
+      notWhen: null,
+      correctsId: null,
+      scope: 'project:abc',
+      supersededBy: 'target-1',
+      status: 'superseded',
+    })
+    assert.equal(edit2.ok, true)
+    assert.equal(edit2.version, 3)
+    const rowAfter2 = store.getUnit(a.id)
+    assert.equal(rowAfter2.not_when, null, 'notWhen null = 清')
+    assert.equal(rowAfter2.corrects_id, null, 'correctsId null = 清')
+    assert.equal(rowAfter2.scope, 'project:abc', 'scope 可更新')
+    assert.equal(rowAfter2.superseded_by, 'target-1', 'supersededBy 可写')
+    assert.equal(rowAfter2.status, 'superseded', 'status 可更新')
+    assert.equal(rowAfter2.content, '第一轮编辑后的正文。', '未传 content 保持原值')
+    assert.deepEqual(JSON.parse(rowAfter2.meta), { tag: 'keep' }, '显式清空两列不等于清空 meta')
+
+    // supersededBy null = 清；notWhen 可重新设置；其余字段未传保持
+    const edit3 = store.updateUnit(a.id, { notWhen: '新的不适用条件', supersededBy: null })
+    assert.equal(edit3.ok, true)
+    assert.equal(edit3.version, 4)
+    const rowAfter3 = store.getUnit(a.id)
+    assert.equal(rowAfter3.not_when, '新的不适用条件')
+    assert.equal(rowAfter3.superseded_by, null, 'supersededBy null = 清')
+    assert.equal(rowAfter3.status, 'superseded', 'status undefined 保持原值')
+    assert.equal(rowAfter3.scope, 'project:abc', 'scope undefined 保持原值')
+    assert.equal(rowAfter3.version, 4)
+
+    assert.equal(store.updateUnit('nope', { content: 'x' }).ok, false)
+    assert.equal(quickCheck(db).ok, true)
+  } finally {
+    closeDb(db)
+  }
+})
+
+test('updateUnit null 语义：content:null 保持正文不变且 version 不增；空字符串仍按原逻辑落库；其他文本列 null 保持原值', () => {
+  const db = tmpDb()
+  try {
+    migrate(db)
+    const store = new Store(db)
+    const a = store.insertUnit({ track: 'memory', scope: 'global', kind: 'rule', content: '原始正文不可被 null 覆盖。', meta: { x: 1 } })
+    const before = store.getUnit(a.id)
+
+    // content:null = 未提供 → no-op：正文不变、version 不增、不写 history / changes
+    const noop = store.updateUnit(a.id, { content: null, reason: 'null edit' })
+    assert.equal(noop.ok, true)
+    assert.equal(noop.version, before.version, 'content:null 不得 bump version')
+    assert.equal(noop.unchanged, true)
+    const after = store.getUnit(a.id)
+    assert.equal(after.content, before.content, 'content:null 必须保持原正文（不得写成字符串 "null"）')
+    assert.equal(after.version, 1)
+    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM unit_history WHERE id = ?').get(a.id).n, 0, 'no-op 不写 history')
+    assert.equal(
+      db.prepare("SELECT COUNT(*) AS n FROM changes WHERE entity_id = ? AND op = 'upsert'").get(a.id).n,
+      1,
+      'no-op 不写新的 upsert changes',
+    )
+
+    // 其他文本列 null 也一致表示「保持原值」
+    const noop2 = store.updateUnit(a.id, {
+      content: null,
+      kind: null,
+      track: null,
+      status: null,
+      scope: null,
+      meta: null,
+      importance: null,
+      notWhen: null,
+      correctsId: null,
+      supersededBy: null,
+    })
+    assert.equal(noop2.ok, true)
+    assert.equal(noop2.version, 1)
+    assert.equal(noop2.unchanged, true)
+    const after2 = store.getUnit(a.id)
+    assert.equal(after2.kind, before.kind)
+    assert.equal(after2.track, before.track)
+    assert.equal(after2.status, before.status)
+    assert.equal(after2.scope, before.scope)
+    assert.equal(after2.meta, before.meta)
+    assert.equal(Number(after2.importance), Number(before.importance))
+    assert.equal(after2.not_when, null)
+    assert.equal(after2.corrects_id, null)
+
+    // content:null 与其他字段同传：正文保持、其他字段照常生效
+    const b = store.insertUnit({ track: 'memory', scope: 'global', kind: 'fact', content: '正文 B 不应被 null 覆盖。' })
+    const partial = store.updateUnit(b.id, { content: null, notWhen: '仅离线时' })
+    assert.equal(partial.ok, true)
+    assert.equal(partial.version, 2, '有其他实际改动时正常 version++')
+    const afterB = store.getUnit(b.id)
+    assert.equal(afterB.content, '正文 B 不应被 null 覆盖。')
+    assert.equal(afterB.not_when, '仅离线时')
+
+    // 空字符串仍按原逻辑写入（不是 null；version++，旧正文进 history）
+    const empty = store.updateUnit(a.id, { content: '', reason: 'clear text' })
+    assert.equal(empty.ok, true)
+    assert.equal(empty.version, 2)
+    assert.equal(store.getUnit(a.id).content, '', '空字符串仍按原逻辑写入空正文')
+    const hist = db.prepare('SELECT content FROM unit_history WHERE id = ? AND version = 1').get(a.id)
+    assert.equal(hist.content, before.content)
+    assert.equal(quickCheck(db).ok, true)
   } finally {
     closeDb(db)
   }
@@ -247,7 +468,7 @@ ${TRACK_GUIDE}
 2. 不确定的内容 confidence 给低分（助手推断 ≤0.6，用户明说可 0.9+）；
 3. 保留原文语言与标识符原样，不要翻译、不要改写路径与组件名。`
 
-test('EXTRACT_SYSTEM 的改造面已登记：occurredAt + 排除清单，抹掉这两批新增即与改造前逐字一致（golden 对比）', () => {
+test('EXTRACT_SYSTEM 的改造面已登记：occurredAt + notWhen/corrects + 排除清单，抹掉这些新增即与改造前逐字一致（golden 对比）', () => {
   // P0-2 新增的「不要把插件注入的段当用户发言」清单：**显式登记**在这里，
   // 而不是把断言放宽成"包含关系" —— 这个 golden 的作用就是拦住无意的提示词漂移。
   const EXCLUDE = [
@@ -258,13 +479,20 @@ test('EXTRACT_SYSTEM 的改造面已登记：occurredAt + 排除清单，抹掉�
   ]
   let stripped = EXTRACT_SYSTEM
     .replace(',"occurredAt":"YYYY-MM-DD 或 null"', '')
-    .replace('\n4. occurredAt = 这条事实/事件**发生**的时间（不是现在、不是对话时间）：能从上下文判定就写 YYYY-MM-DD，判不出或只是泛泛而谈就写 null，**不要编造日期**。', '')
+    .replace(',"notWhen":"≤200字的不适用条件或 null","corrects":"明确更正的旧记忆 id（仅当对话明确纠正且带 [mem:id] 时）或 null"', '')
+    .replace('\n4. occurredAt = 这条事实/事件**发生**的时间（不是现在、不是对话时间）：能从上下文判定就写 YYYY-MM-DD，判不出或只是泛泛而谈就写 null，**不要编造日期**；', '')
+    .replace('\n5. notWhen = 这条记忆的**不适用条件**（什么情况下不该套用这条，≤200 字）；没有就写 null，不要硬凑；', '')
+    .replace('\n6. corrects = 本条明确否定了哪条旧记忆时，填那条旧记忆的 id（仅当用户明确纠正旧结论、且对话里带有 [mem:id] 标记时）；不确定、只是补充或延续就写 null，**不要猜 id**。', '')
     .replace('不要翻译、不要改写路径与组件名；', '不要翻译、不要改写路径与组件名。')
   for (const line of EXCLUDE) stripped = stripped.replace(line, '').replace(line, '')
   stripped = stripped.replace(/\n{2,}/g, '\n')
   assert.equal(stripped.replace(/\n+/g, '\n'), PRE_CHANGE_SYSTEM.replace(/\n+/g, '\n'), '除已登记的改动外，提示词必须与改造前逐字一致')
   assert.ok(EXTRACT_SYSTEM.includes('"occurredAt":"YYYY-MM-DD 或 null"'), '输出格式必须声明 occurredAt')
   assert.ok(EXTRACT_SYSTEM.includes('4. occurredAt ='), '必须给出 occurredAt 的填写判据（判不出写 null，不要编造）')
+  assert.ok(EXTRACT_SYSTEM.includes('"notWhen":"≤200字的不适用条件或 null"'), '输出格式必须声明 notWhen')
+  assert.ok(EXTRACT_SYSTEM.includes('"corrects":"明确更正的旧记忆 id（仅当对话明确纠正且带 [mem:id] 时）或 null"'), '输出格式必须声明 corrects')
+  assert.ok(EXTRACT_SYSTEM.includes('5. notWhen ='), '必须给出 notWhen 的填写判据')
+  assert.ok(EXTRACT_SYSTEM.includes('6. corrects ='), '必须给出 corrects 的填写判据')
   for (const line of EXCLUDE) assert.ok(EXTRACT_SYSTEM.includes(line.trim()), `P0-2 排除清单必须在场：${line.slice(0, 20)}…`)
 })
 

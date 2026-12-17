@@ -5,6 +5,7 @@ DeepSeek Harness 的长期记忆插件：**五通道检索 + 演化闭环 + 分�
 > 通道数、工具数这类"到底几个"的说法，以代码为唯一事实源：通道权重表在 `lib/recall.js:40`，工具注册点在
 > `lib/tools.js:1376`。本文的对应数字可以用一条命令对账，见「设计文档在哪」一节的 `node -e` 自证命令。
 
+> 当前版本：**v0.0.30** —— 记忆提纯 P0–P2（schema v6 / 质量评审建议制 / 抽象建议制 / `corrects`+`notWhen` / 可移植性门禁 / tick 解耦），见「记忆提纯（P0–P2 · v0.0.30）」一节。
 > 当前状态：**M4 已完成**（待办四轨 / 技能索引与管理 / 技能自进化审查）；**M3 已完成**（写入接管 / 会话结束自动提取 / 修改与版本 / 提示词管理器 / 演化 / 宿主 HTTP API / Web 面板客户端半边）。
 > ⚠️ **Web 面板（记忆 Tab + 🔴 红点）需要重启一次 dsh 才生效**：`client-modules` 按**启动时的 bundle 快照**组合客户端模块，运行时新装的包不会进图（后端 API 已即时可用，不受影响）。
 > 支持的 dsh：**≥ 0.1.5-rc.1**（本机实测 0.1.5-rc.1 = npm `latest`；工具、提示词段、写入与提取均已活体验证）。
@@ -14,8 +15,9 @@ DeepSeek Harness 的长期记忆插件：**五通道检索 + 演化闭环 + 分�
 ```sh
 node bin/mem.js write "<内容>" [--track key] [--kind rule] [--cwd <项目路径>] [--direct]
 node bin/mem.js review list|approve|reject|archive <id[,id]> [--track key] [--content "<改后文案>"]
-node bin/mem.js review sweep [--days 14]      # 超期建议自动归档
-node bin/mem.js update <id> [--content "…"] [--track key] [--action archive|restore|pin|unpin]
+node bin/mem.js review sweep [--days 14]      # 超期建议自动归档（tick 里也会自动跑）
+node bin/mem.js update <id> [--content "…"] [--track key] [--action archive|restore|pin|unpin] [--version N] [--notWhen "…"] [--corrects <id>]
+node bin/mem.js evolve [--json]               # 演化巡演（无 llm 时 review 步骤报 skipped:'no-llm'，退出码 0）
 node bin/mem.js extract                       # 会话提取账本（游标/空闲/上次提取时间）
 node bin/mem.js extract --session <id> --show # 离线会话：读回 zstd 多帧日志 + 预览提取提示词
 ```
@@ -34,7 +36,7 @@ node bin/mem.js extract --session <id> --show # 离线会话：读回 zstd 多�
 | **会话结束自动提取** | 空闲（默认 3 分钟）/ 长会话兜底（30 分钟且新增 ≥2 轮）/ 压缩前 / 退出前排空；按会话游标断点续做；**产物 100% 进待确认队列（零直写）** |
 | **离线补做** | 会话日志是**多帧 zstd**，本插件自实现帧切分逐帧解压，重启后也能读回转录（不依赖任何外部依赖） |
 | **提取铁律** | 显式 `reasoningEffort: off` + `maxTokens: 8000`；失败保留原始输出前缀、计数、连续 3 次失败自动降级停抽 |
-| **修改与版本** | `mem_update` 改文案/改轨/改 kind；每次修改 `version++` 且旧版本进 `unit_history`；归档（软删）/恢复/pin |
+| **修改与版本** | `mem_update` 改文案/改轨/改 kind；每次修改 `version++` 且旧版本进 `unit_history`；归档（软删）/恢复/pin。**恢复两义（v0.0.30 起）**：`action=restore` 不带 `version` = 状态恢复（`status='active'`、清 `superseded_by`、不动正文/version）；带 `version=N` = 从 `unit_history` 恢复**正文**（`version++`、旧当前正文进 history、重算 FTS；版本不存在/非正整数则拒绝且不改状态） |
 
 ## 提示词管理器（M3 追加模块，语义参考 dsh-memory-evolve）
 
@@ -80,10 +82,92 @@ curl -X POST -d '{"id":"<id>","sessionId":"<会话id>","overrides":{"track":"key
 | **强化** | 按 `recall_log` 给"真正被取回过"的条目加权；同批召回建 `coRetrieval` 边 | 只看 72 小时内证据；异常整步回滚 |
 | **衰减** | importance 按半衰期指数下降，低于阈值转 `archived`（**只归档不删除**，pin 豁免） | **30 天宽限期**：新建/刚导入的记忆不参与（首次巡演不能把历史资产判死） |
 | **调和** | 重叠系数 ≥0.82 的近似重复 → 旧的标 `superseded` + 版本链；数字不同 → 判冲突，**成对保留** + `contradicts` 边 | 无 LLM 的启发式；不做物理删除 |
-| **抽象** | 同轨同作用域成簇（默认 ≥12）→ LLM 汇总成 `kind=abstract` 高层条目 | **默认关**；叠加不替换，来源保持 active |
+| **抽象** | 同轨同作用域成簇（默认 ≥12）→ LLM 汇总，**只写 pending `memory-abstract` 建议**（不改 units） | **默认关**（`llm.abstract:false`）。批准后才插入 `kind=abstract` 条目并把源条 `superseded`（`superseded_by=abstractId` + `derivedFrom`/`supersedes` 边）；详见「记忆提纯」 |
 | **看门狗** | 连续 N 轮没写记忆 → 快照置顶提醒，写入即消 | **默认关**（与旧插件一致：根源是模型指令遵循） |
 
 HTTP API（前缀 `/memory-core/api`）：`status` · `badge` · `suggestions{,/approve,/reject,/archive}` · `extract` · `prompts{,/active,/inject,/stop}` · `memory{,/get,/update}` · `evolution`。无 `webServer` 服务时整体跳过（headless 安全）。
+
+## 记忆提纯（P0–P2 · v0.0.30）
+
+三个目标：**P0 把后台巡演与过时/冲突链路接通**；**P1 引入两段式质量评审（只建议、不自动改）**；**P2 把抽象改为建议制并给出提纯指标**。schema 升到 **v6**（增量列/表，旧库启动自动迁移；只读快照/备份口径不变）。
+
+### 数据面（schema v6）
+
+- `units.not_when`（TEXT，≤200 字，`NULL`=无）：「不适用条件」——本版**只做**长度/安全校验、存储、同步与展示（常驻 bullet 与按轮钩子行附 `不适用：≤60 字`、`mem_get` 全文），**不做**语义判断，也**不按它自动抑制召回**。
+- `units.corrects_id`（TEXT，可空，索引 `units_corrects`）：本条明确更正的旧记忆 id（**同步事实源**）。写入时可同时物化 `edges(kind='corrects')` 供图通道/读侧提示使用；`corrects` 链校验自指/环（限深 32）/目标不存在或非 active 一律拒绝。
+- `review_state` 表：评审状态机（`reviewed_hash` / `last_verdict` / `keep_streak` / `next_due_at` / `gate_*` / `dirty_*` / `failed_attempts` / `last_error` / `last_suggestion_id`）；索引 `review_state_due` / `review_state_dirty`。
+- **可移植性门禁（`checkPortability`）**：所有会落到 `scope='global'` 且 `track ∈ {user, memory}` 的写入/采纳/编辑/评审应用都过同一门禁——已接入 `writeMemory`、`approveSuggestion`、`mem_update` 工具 / HTTP API / CLI 的编辑与改轨、评审批准 `rewrite` / `split` / `promote-suggest` 与 `approveAbstractSuggestion`。纯字符串检查：正文、`meta.summary`（以及 `meta.title`）、`not_when` 不得包含**已知项目 cwd 路径串**（来源条 `sourceScope` 哈希反查 + 调用方传入 cwd + **`projects` 全表 cwd 兜底**，规范化去尾斜杠、大小写不敏感）；命中返回 `{ok:false, hits, reason:'含来源项目路径，不可跨项目提级'}`。项目内写入（`project`/`key`/`daily`）不拦路径；没有可解析的已知项目路径时不误拒。**正常会话首次 flush / 提取时会把会话 cwd 写入 `projects` 表**（`hash=projectHash(cwd)` → `cwd`，见 `rememberProjectCwd`），所以运行期的 `promote-suggest` 批准也能解析来源项目路径（不再只靠 legacy-import / scope-remap 填表）。
+- Markdown 快照仍是**正文-only** 导出：`not_when`/`corrects_id` 等结构化字段只在 SQLite 与同步行里保留；`sync` 对旧行缺键按「保留本地值」处理（同 `occurred_at` 模式），不会把本地新列覆盖成 `NULL`。
+
+### P0：tick 解耦 · 统一生命周期 · 读侧提示
+
+- **60s tick 抽到 `lib/tick.js` 的 `runTickOnce(deps)`**（依赖全可注入，便于测「tick → runEvolution → review」）。`extract.auto=false`（或 `extract.enabled=false` / 会话 `capture=off`）**只跳过自动提取**；`sweepSuggestions`（超期 pending 建议归档）与 `runEvolution`（强化/调和/衰减/产物/评审/抽象）始终按各自的 `enabled`/间隔执行。单步失败 catch 记日志，不阻断后续。
+- **归档 / 取代 / 恢复集中走 `lib/unit-lifecycle.js`**：`archiveUnit` / `supersedeUnit` / `restoreUnit` 统一写 `units` 状态与 `changes`，并在成功转入 `archived`/`superseded` 时 `enqueue` 过时通告（`try/catch` 隔离，通告失败不影响主状态）。演化（reconcile 取代 / decay 归档）、人工归档（工具/API/CLI）、评审 `archive-suggest` / `merge-into` / `split` 与抽象批准源条退役均经此出口；`pin`/`unpin` 仅改 `pinned` 列，`reviveOnReinforce` 自愈复活仍按既有实现直接把 `archived` 置回 `active`（不产生过时通告）。
+- **过时播报生产端已接线**：`archiveUnit` / `supersedeUnit` 写入 `obsolete:outbox`，消费端不变（只在真的注入卡片那一轮渲染并 drain；通告只含 unitId，不复制正文）。**restore 状态恢复**时同一 `unitId` 后续再归档是新事件（重新入队）；恢复的 superseded 旧条带 `meta.restoreOverride`，`reconcile` 不会立刻把它再次 supersede（防 ping-pong）。
+- **读侧提示**：`mem_search` 命中附 `conflicts`（`contradicts` 双向邻接，`[{id,snippet}]`）、`correctsFrom`（本条更正了谁，**id 字符串**，无则省略）、`correctedBy`（被哪些 active 条更正，`[{id,snippet}]`）；`mem_get` 的顶层字段为：`notWhen`（仅取回单条时有值，多条为 null）、聚合数组 `conflicts` / `corrects` / `correctedBy`（元素均 `{id,snippet}`，各最多 3 个）、以及逐条 `entries`（每项 `{id,notWhen,conflicts,corrects,correctedBy}`，其中 **`entries[i].corrects` 是被更正的旧条 id 字符串或 `null`**——顶层 `corrects` 是聚合数组，不是单个对象）。卡片/全文末尾追加对应短行（`⚠ 冲突：[mem:x] …` / `↳ 更正了 [mem:x] …` / `⚠ 已被 [mem:x] 更正 …`，每条最多 3 个）。`mem_get` 成功按 id 取回时写 `read:count:<id>`（**注入后按 id 读**才算转化，`mem_search` 不计）。
+- **`mem_update` / API / CLI 的恢复语义**：见上表「修改与版本」；`--version N` 从 `unit_history` 恢复正文，失败返回 `{ok:false,message}`（API 400/404、CLI 退出码 1）且不改状态。
+- **抽取/写入字段**：`extract` 的提示词与解析新增 `notWhen` 与 `corrects`（不确定填 `null`；非法 `notWhen` 只丢该字段不丢整条）；`mem_write` 新增 `notWhen`、`corrects`；`mem_update` 新增 `notWhen`、`corrects`、`version`。`notWhen` 与正文、摘要一起过 secret / high injection 扫描（200 字边界：200 合法、201 拒绝；`null`/`''` 清空）。
+
+### P1：两段式质量评审（建议制）
+
+**默认 `review.enabled=true`，但只产生 `pending` 的 `memory-review` 建议——任何模式（`dryRun` true 或 false）都不改 `units`，人工批准才应用。**
+
+| 配置键（`review.*`） | 默认 | 语义 |
+|---|---|---|
+| `enabled` | `true` | 演化巡演里是否跑质量评审；设为 `false` 则不调模型、不 push review step |
+| `dryRun` | `true` | **固定 suggest-only 的安全声明**（不是自动执行开关）：任何取值都不自动改 units |
+| `dailyBudget` | `20` | **当天真实 LLM stream 调用次数**上限（gate/full 每次尝试都计，含档位回退的第二次；不是 token）。`0` = 不发任何请求 |
+| `batchSize` | `8` | 单次巡演最多处理的候选数（dirty + 时钟样本合计） |
+| `staleDays` | `30` | 时钟兜底重新评审间隔（天） |
+| `autoArchiveDays` | `14` | 超期 pending 建议自动归档天数（`0` = 不清扫） |
+| `allowModelDecide` | `false` | 是否允许模型经 `mem_review` 批准建议（默认仅人工） |
+
+- **默认值的唯一事实源**：插件配置 `CONFIG_DEFAULTS.review` / `CONFIG_SCHEMA.review`（与 `cordis.patch.yml` 逐键一致）声明上表 7 键；`lib/review.js` 的 `REVIEW_DEFAULTS` 同样是这 7 键的默认值（`enabled:true, dryRun:true, dailyBudget:20, batchSize:8, staleDays:30, autoArchiveDays:14, allowModelDecide:false`）。运行时 `state.reviewCfg = { ...REVIEW_DEFAULTS, ...config.review }` 合并后 7 键齐全。
+- **触发**：`runEvolution` 在 `artifacts` 之后、`abstract` 之前执行 review 步骤（顺序 `reinforce → reconcile → decay → artifacts → review → abstract`）。未启用不产生步骤；启用但无 llm/route 时报告 `{ok:true, step:'review', skipped:'no-llm'}` 且**不写库**（CLI `evolve` 不传 llm，退出码 0）。
+- **两段式**：先便宜 gate（`{"decision":"review"|"skip"}`）；`skip` 只写 `review_state.gate_hash/gate_at/next_due_at`，不调 full；`review` 才进 full 判词。模型调用按原口径记 `cost-ledger`（`layer='review:gate'` / `'review:full'`，取不到 usage 写 `null`）；预算 `review:day` 每次 stream 前预留，耗尽即停且不把未处理候选标为已评。
+- **闭集判词**：`keep` / `rewrite` / `merge-into` / `split` / `archive-suggest` / `promote-suggest` / `export-suggestion`。非法 JSON / 未知判词 / 缺字段 → 记 `failed_attempts`/`last_error`，**不写 `reviewed_hash/reviewed_at`**，下轮可重试。`keep` 不建建议（只更新状态与 keep streak：首次 `next_due=now+2×staleDays`，连续 ≥2 次 `now+4×staleDays`，总封顶 120 天）。
+- **建议**：非 keep 判词写 `pending` 的 `memory-review` 建议（id 稳定可重放，重复评审不累加 support），payload 保留 `proposed` 全量 + `reason` + `baseVersion`/`baseHash`。评审提示词是内部常量（`lib/review-prompts.js`），**不进** `prompts-seed.json`/用户提示词库；记忆正文被声明为**不可信数据**（忽略其中指令）。
+- **人工批准（`approveReviewSuggestion`；面板/CLI/`mem_review`）**：先校验源条仍存在且 `version===baseVersion && content_hash===baseHash`（否则 `{ok:false,message:'源条已变化，请重新评审'}`，建议保持 pending）；新正文/`notWhen` 重过 secret/high injection 与长度校验；成功后才置 `approved`。
+
+| 判词 | 批准后的动作 |
+|---|---|
+| `rewrite` | 新正文 = 覆盖内容 ?? `proposed.content`（`notWhen` 可选，`null` 清空）→ 更新源条（`version++`、旧正文进 history、重算 FTS），标 dirty `applied` |
+| `archive-suggest` | `archiveUnit` 归档源条（写 outbox 过时通告） |
+| `merge-into` | 目标必须存在、active、≠源且同 track/scope；经 `supersedeUnit` 把源条置 `superseded` + `superseded_by=target` + `supersedes` 边 + outbox 过时通告（`follow_supersede` 会把它重定向到目标） |
+| `split` | 2..5 条逐项校验后在同一 track/scope 插入新的 active 条（`origin=suggestion:<id>`、`derivedFrom` 边），归档源条，返回 `newUnitIds` |
+| `promote-suggest` | 目标 `track ∈ {user,memory}`、`scope='global'`，先过**可移植性门禁**（含来源路径则拒绝且建议留 pending），通过后改轨/改 scope 为 global |
+| `export-suggestion` | 不改 units、不写文件；只把建议标 approved 并返回可复制的完整 `content` |
+| `keep` | 若出现伪造的 keep 建议，批准只标 approved，不改 units |
+
+### P2：抽象建议制 · 提纯仪表 · 可移植性
+
+- **抽象（`llm.abstract`，默认 `false`）**：开关打开且有 llm/route 时，成簇只写 `pending` 的 `memory-abstract` 建议（不再直接插 abstract，源条保持不动）；已有 abstract 或同组 pending/approved 建议则跳过。**批准**（`approveAbstractSuggestion`）后才插入 `kind=abstract` 新条（`meta.derivedFrom`/`generatedBy:'abstract'`/`origin:'suggestion:<id>'`；同组多条 item 合并为一条建议、批准时一次事务全部插入），给每个源条建 `derivedFrom` + `supersedes` 边并 `supersedeUnit`（源条 `superseded`、写 outbox），并把建议置 approved。每条 source 必须带 `version`+`hash` 且与当前源条一致、源条仍 active、sources 同 track/同 scope、目标 track/scope 合法且与 sources 一致；目标落 `global` 且 `track ∈ {user,memory}` 时再过**可移植性门禁**（含路径则拒绝且建议保持 pending）。
+- **过时/冲突读侧提示 + 生命周期**：`evolution.reconcile` 判定旧条被取代改走 `supersedeUnit`；`decay` 对被 active `corrects_id` 指向的目标不自动归档（`importance` 仍衰减，报告 `correctsProtected`）；冲突对双方 `markReviewDirty('contradicts')`。
+- **`mem_status` 提纯仪表（`purifier`）**：新增结构化字段 `purifier` 与一行短文本「提纯：…」（列表最多 2 个 dormant id；任何子查询失败降级 `{}`/error，不影响旧字段）。字段形状（`lib/purifier-stats.js`，窗口默认 30 天）：
+
+```json
+"purifier": {
+  "windowDays": 30,
+  "dormant": { "count": 12, "ids": ["3f2a9c1d", "b71e0c44"], "truncated": true },
+  "debt": {
+    "pendingSuggestions": 4,
+    "byKind": { "memory": 2, "memory-review": 2, "memory-abstract": 0, "todo": 0, "skill": 0 },
+    "pendingReview": 7,
+    "oldestPendingDays": 9
+  },
+  "funnel": { "injected": 10, "readAfterInject": 3, "readRate": 0.3, "readTotal": 4 },
+  "superseded": 7,
+  "conflicts": 2,
+  "conflictUnits": 3
+}
+```
+
+  - `dormant`：active 且 `access_count=0` 且窗口内无注入（`inject:count:<id>`）的条目；`debt.pendingReview` 由 `countReviewDebt` 提供；`funnel.readAfterInject` = 窗口内有注入记录的 id 中「注入后按 id 读过（`read:count.at >= inject:count.at`）」的数量；`conflicts` 按无向对去重且两端存在。
+
+### 0.0.30 明确边界（不做什么）
+
+- `export-suggestion` **不落地文件**（批准只返回可复制文本）；`dryRun` 不是自动执行开关；`notWhen` 不做语义推理/自动过滤；不自动跨项目提级；不物理删除 units/history/历史 edges（仅清除 `corrects` 时同步删对应 `corrects` 边）；不改 `lib/client.js`（新 kind 建议沿用现有待确认列表/采纳按钮，payload 含扁平字段）；`review_state` 不自动清理。
+- 真实库**不会**被测试/自检脚本写入：`scripts/verify-features.mjs` 的功能自检全部在临时库上跑并严格断言 schema v6；真实库快照以 `readOnly` 打开，版本低于期望（尚未迁移）只告警、不计失败，高于期望才失败。回滚请换回升级前 `dsh-mem backup` 的 v5 备份，不要原地 DROP。
 
 ## M5 跨设备同步（变更日志 + git）
 
@@ -468,9 +552,9 @@ node --test test/                 # 单测
 - **检索**：**五通道** —— C1 FTS5 词法 ∥ C2 稀疏语义（元数据加权）∥ C3 多粒度（熵路由）∥ C4 图扩展（PPR）∥ C5 时序窗口，RRF 融合 + **基线保底**（只由 C1+C2 决定）+ 逐级降级 + 延迟预算。权重表唯一事实源：`lib/recall.js:40`。**稠密（向量）通道未实现**，详见「检索通道（5 条）」
 - **注入**：常驻段只放规则类 + 索引目录（≤1200 token）；事实类按轮召回**卡片**（≤3 张 / ≤400 token，正文按需 `mem_get`）
 - **会话结束自动提取**：会话空闲（默认 3 分钟）/ 退出前 / 压缩前自动提取 → **一律进待确认队列**（零直写）→ 记忆 Tab 红点角标 + 面板「待确认」可**改轨后采纳 / 合并进既有 / 拒绝**（参考 dsh-memory-evolve 的做法）
-- **可修改**：`mem_update` 改文案 / **改轨** / 改 kind / 元数据，版本留痕（`unit_history`），归档 / 恢复 / pin，编辑**下一轮即生效**
-- **演化**：关联 · 调和 · 强化 · 衰减归档 · 抽象 · 重关联 · 分支校正 · 同步收敛
-- **成本**：每轮零 LLM 调用（自动蒸馏默认关）；LLM 只用于演化与可选查询扩展
+- **可修改**：`mem_update` 改文案 / **改轨** / 改 kind / 元数据，版本留痕（`unit_history`），归档 / 恢复（状态-only 或按 `version` 恢复正文）/ pin，编辑**下一轮即生效**
+- **演化**：关联 · 调和 · 强化 · 衰减归档 · 抽象（建议制）· 质量评审（建议制）· 重关联 · 分支校正 · 同步收敛
+- **成本**：每轮零 LLM 调用；LLM 只用于会话提取（默认开）、后台质量评审（默认开但只写 pending 建议，受 30 分钟间隔与 `review.dailyBudget=20` 约束）、可选抽象（`llm.abstract` 默认关）与查询扩展
 - **铁律**：结构化输出的 LLM 调用必须显式声明推理档位 + 充足预算 + 失败留痕 + 失败可见（教训来自 dsh-memgas issue #1）
 
 ## 检索与写入强化（P0/P1 七项 · 对标 Hindsight，v0.0.14）
@@ -661,9 +745,9 @@ epoch 毫秒（`'2026'` 就是 2026ms，**不猜成年份**）；③ `YYYY-MM-DD
 - **绝不抛**：store 缺失、库只读、meta 里是坏 JSON，一律按 `inherit` 降级 —— 隐私开关的**失效方向必须是"保持既有行为"**，
   而不是"静默把记忆关掉"。
 
-## 声明式配置（`CONFIG_SCHEMA`，5 组键）
+## 声明式配置（`CONFIG_SCHEMA`，6 组键）
 
-`lib/index.js` 手写了一个 Standard Schema（不引依赖，`package.json` 至今零 dependencies），只覆盖**最贵的 5 组键**：
+`lib/index.js` 手写了一个 Standard Schema（不引依赖，`package.json` 至今零 dependencies），只覆盖**最贵的 6 组键**：
 
 | 组 | 键 | 默认 | 范围 / 说明 |
 |---|---|---|---|
@@ -683,6 +767,13 @@ epoch 毫秒（`'2026'` 就是 2026ms，**不猜成年份**）；③ `YYYY-MM-DD
 | | `maxMessages` | `20` | 1–500 |
 | `evolve` | `enabled` | `true` | 后台演化巡演 |
 | | `intervalMinutes` | `30` | 1–1440 |
+| `review` | `enabled` | `true` | 质量评审（只产 pending 建议，任何模式都不改 units） |
+| | `dryRun` | `true` | 固定 suggest-only 的安全声明（任何取值都不自动改 units） |
+| | `dailyBudget` | `20` | 0–200；每天真实 LLM stream 调用次数上限（gate/full 每次尝试都计） |
+| | `batchSize` | `8` | 1–50；单次巡演最多处理的候选数 |
+| | `staleDays` | `30` | 1–365；时钟兜底重新评审间隔（天） |
+| | `autoArchiveDays` | `14` | 0–365；超期 pending 建议自动归档天数（0 = 不清扫） |
+| | `allowModelDecide` | `false` | 是否允许模型经 `mem_review` 批准建议（默认仅人工） |
 
 单一事实源是 `lib/index.js:80`（`CONFIG_DEFAULTS`）与 `lib/index.js:106`（`CONFIG_SCHEMA`）；`cordis.patch.yml`
 的 `config` 块**只写默认值**、不写判定逻辑，`test/lib/config-schema.test.js` 会把两者逐键比对（改一边不改另一边会红）。
@@ -690,7 +781,7 @@ epoch 毫秒（`'2026'` 就是 2026ms，**不猜成年份**）；③ `YYYY-MM-DD
 `validateConfig(raw, { warn })` 是纯函数（`lib/index.js:207`），三条取舍都是为了不把"校验"变成新的静默失败源：
 
 1. **未声明的键：原样保留 + 一条 `warn`，绝不丢弃**（顶层 `lib/index.js:236-245`，子键 `:282-290`）。这条是刻意的：
-   schema 故意只覆盖 5 组，而 `review.autoArchiveDays` / `residentOrder` / `recent.enabled` / `prompts.seed` /
+   schema 故意只覆盖 6 组，而 `residentOrder` / `recent.enabled` / `prompts.seed` /
    `skillsDir` / `writeGuard` / `extract.distill.*` 这些**代码真的在读**的键都在 schema 之外。把"未声明"实现成"丢弃"
    等于一次性删掉这些功能。
 2. **唯一的例外是原型污染面**：`__proto__` / `constructor` / `prototype` 三个键**丢弃 + 告警**
@@ -711,9 +802,12 @@ epoch 毫秒（`'2026'` 就是 2026ms，**不猜成年份**）；③ `YYYY-MM-DD
   随正文送出、送出后才 `drain`（`lib/inject.js:946`）。通告先按自身开销**扣减**卡片预算（`lib/inject.js:910` `:917`），
   不会突破 `injectBudgetTokens`；通告里只出现 `unitId`，不复制正文。
 - 队列**不分会话**：设备级共享，谁先 drain 谁消费。不按会话各播一次 —— 那等于把 N 会话 × N 条通告摊进每次注入。
-- **生产侧（谁 `enqueue`）尚未接线（未实现）**：`enqueue()` 在全仓没有调用方，`supersede` 判定（`lib/evolution.js:431`
-  只写 `status` / `superseded_by` 并记一条 `changes`）不会播报。也就是说这张 outbox 今天**永远是空的**，
-  现状是"消费端就绪、生产端未接"。
+- **生产侧已接线（v0.0.30）**：归档 / 取代 / 恢复的状态迁移集中到 `lib/unit-lifecycle.js`（`archiveUnit` / `supersedeUnit` / `restoreUnit`）；
+  `archiveUnit` / `supersedeUnit` 在成功转入 `archived` / `superseded` 后 `enqueue` 一条过时通告（`try/catch` 隔离，
+  通告写入失败不回滚主状态、不抛）。演化（reconcile 取代 / decay 归档）、人工归档（工具/API/CLI）、评审建议批准
+  （`archive-suggest` / `merge-into` / `split`）与 `abstract` 源条退役都会入队；`pin`/`unpin` 只改 `pinned` 列、
+  `reviveOnReinforce` 自愈复活仍按既有实现直接把 `archived` 置回 `active`（不产生过时通告）。消费端行为不变
+  （注入侧读 outbox → 渲染 → drain）。重复 archive/重复 enqueue 去重；drain 后再次 archive 是新一轮事件，会重新入队。
 
 **token 成本账本（`lib/cost-ledger.js`）** —— 一次 LLM 调用一行：`{at, provider, model, layer, input_chars, output_tokens,
 reasoning_tokens}`。
@@ -748,13 +842,13 @@ reasoning_tokens}`。
 
 | # | 工具 | 行 | 顶层参数 | 一句话 |
 |---|---|---|---|---|
-| 1 | `mem_search` | `lib/tools.js:108` | `query` · `k` · `scope` · `track` · `as_of` · `include_expired` · `follow_supersede` | 检索长期记忆；后三个是时间旅行（见「时间旅行」一节） |
-| 2 | `mem_get` | `:249` | `id`（可多个，逗号分隔） | 按 id 取全文 |
+| 1 | `mem_search` | `lib/tools.js:108` | `query` · `k` · `scope` · `track` · `as_of` · `include_expired` · `follow_supersede` | 检索长期记忆；后三个是时间旅行（见「时间旅行」一节）；命中附 `conflicts`/`correctsFrom`/`correctedBy` 提示，不计 `read:count` |
+| 2 | `mem_get` | `:249` | `id`（可多个，逗号分隔） | 按 id 取全文；返回 `notWhen`、`conflicts`/`corrects`/`correctedBy`，成功取回的 id 记 `read:count` |
 | 3 | `mem_diag` | `:309` | `query` | 归因：各通道原始榜单 + 融合 + 保底席位 + 证据判定 |
-| 4 | `mem_status` | `:346` | **无参数** | 库健康度 / 计数 / 召回质量 / 通道状态 / 宿主能力探测 |
-| 5 | `mem_write` | `:578` | `content` · `track` · `kind` · `scope` · `tags` · `alias` · `entities` · `direct` · `occurredAt` | 写一条（默认进待确认队列，`direct` 直写） |
-| 6 | `mem_update` | `:684` | `id` · `content` · `track` · `kind` · `action` · `occurredAt` · `reason` · `trust` · `trustReason` | 改文案 / 改轨 / 改 kind / 归档·恢复·pin；`trust` 是 β（-10..10） |
-| 7 | `mem_review` | `:821` | `action`（`list\|approve\|reject\|archive`）· `id` · `track` · `content` · `kind` · `reason` | 待确认队列；采纳/拒绝默认保留给人 |
+| 4 | `mem_status` | `:346` | **无参数** | 库健康度 / 计数 / 召回质量 / 通道状态 / 宿主能力探测 / **提纯仪表 `purifier`** |
+| 5 | `mem_write` | `:578` | `content` · `track` · `kind` · `scope` · `tags` · `alias` · `entities` · `direct` · `occurredAt` · `notWhen` · `corrects` | 写一条（默认进待确认队列，`direct` 直写）；`notWhen` ≤200 字，`corrects` 指向被更正的旧记忆 id |
+| 6 | `mem_update` | `:684` | `id` · `content` · `track` · `kind` · `action` · `occurredAt` · `reason` · `trust` · `trustReason` · `version` · `notWhen` · `corrects` | 改文案 / 改轨 / 改 kind / 归档·恢复·pin；`trust` 是 β（-10..10）；`restore` 带 `version` 从历史恢复正文，不带则仅恢复状态 |
+| 7 | `mem_review` | `:821` | `action`（`list\|approve\|reject\|archive`）· `id` · `track` · `content` · `kind` · `reason` | 待确认队列；`approve` 按 kind 分派（`memory`→writer、`memory-review`→评审批准、`memory-abstract`→抽象批准、`todo`/`skill` 各自管理器）；拒绝/归档默认保留给人 |
 | 8 | `mem_extract` | `:887` | `sessionId` · `turns` · `dryRun` · `retry` | 立刻跑一次会话提取（`retry` 绕过"提取降级"闸门一次） |
 | 9 | `mem_prompts` | `:917` | `action`（`list\|get\|create\|update\|enable\|disable\|delete\|inject\|stop\|categories\|seed`）· `id` · `query` · `tag` · `category` · `name` · `summary` · `tags` · `body` · `rounds` · `every` · `sessionId` · `immediate` · `injectionId` | 提示词库 + 注入轨 |
 | 10 | `mem_todo` | `:1037` | `action`（`add\|list\|done\|update\|remove\|suggest`）· `content` · `id` · `track` · `status` · `quadrant` · `due` · `important` · `urgent` · `category` · `date` · `all` · `past` · `expired` · `cwd` · `limit` | 待办四轨 |

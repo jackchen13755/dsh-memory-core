@@ -46,6 +46,8 @@ test('mem_status：注入率分子分母正确，且列出高频召回条目', a
   assert.ok(out.text.includes('显式检索 3 次'), '口径必须写明是「显式检索」，不能假装是自动召回')
   assert.ok(out.text.includes(`mem:${id}×2`), '高频召回要列出命中次数')
   assert.equal(out.recallStats.topRecalled[0].prov, 'agent')
+  assert.ok(out.purifier && typeof out.purifier === 'object', 'mem_status 结果包含提纯仪表')
+  assert.ok(out.text.includes('提纯：'), '文本包含一行提纯摘要')
   closeDb(db)
 })
 

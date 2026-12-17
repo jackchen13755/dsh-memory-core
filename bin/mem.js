@@ -38,6 +38,9 @@ import * as evolutionModule from '../lib/evolution.js'
 import * as todosModule from '../lib/todos.js'
 import * as skillsModule from '../lib/skills.js'
 import * as syncModule from '../lib/sync.js'
+import * as lifecycleModule from '../lib/unit-lifecycle.js'
+import * as reviewModule from '../lib/review.js'
+import { markReviewDirty } from '../lib/review-state.js'
 
 function parseArgs(argv) {
   const out = { _: [] }
@@ -505,7 +508,7 @@ function cmdWrite(args) {
 function cmdUpdate(args) {
   const id = args.id ?? args._[0]
   if (!id) {
-    console.error('用法：dsh-mem update <id> [--content "<新文案>"] [--track key] [--kind rule] [--action archive|restore|pin|unpin] [--reason "<原因>"]')
+    console.error('用法：dsh-mem update <id> [--content "<新文案>"] [--track key] [--kind rule] [--notWhen "<不适用条件>"] [--corrects <旧记忆id>] [--action archive|restore|pin|unpin] [--version <历史版本>] [--reason "<原因>"]')
     return 2
   }
   const { db, store } = openAndMigrate(args)
@@ -517,21 +520,162 @@ function cmdUpdate(args) {
   }
   const action = args.action ?? 'edit'
   if (['archive', 'restore', 'pin', 'unpin'].includes(action)) {
-    const status = action === 'archive' ? 'archived' : action === 'restore' ? 'active' : null
-    const pinned = action === 'pin' ? 1 : action === 'unpin' ? 0 : null
-    store.db
-      .prepare('UPDATE units SET status = COALESCE(?, status), pinned = COALESCE(?, pinned), updated_at = ?, lamport = lamport + 1 WHERE id = ?')
-      .run(status, pinned, Date.now(), id)
-    store.logChange('unit', id, 'status', { status, pinned })
-    console.log(`${id}：${action} 完成`)
+    if (action === 'archive') {
+      const res = lifecycleModule.archiveUnit({ store, id, reason: args.reason ?? null, source: 'user', noticeReason: '已归档（人工）' })
+      if (!res?.ok) {
+        console.error(res?.message ?? `归档失败：${id}`)
+        closeDb(db)
+        return 1
+      }
+      console.log(`${id}：archive 完成`)
+    } else if (action === 'restore') {
+      const res = lifecycleModule.restoreUnit({
+        store,
+        id,
+        version: args.version === undefined ? null : args.version,
+        reason: args.reason ?? null,
+        editedBy: 'cli',
+      })
+      if (!res?.ok) {
+        console.error(res?.message ?? `恢复失败：${id}`)
+        closeDb(db)
+        return 1
+      }
+      console.log(`${id}：restore 完成${res.restoredVersion != null ? `（正文恢复到 v${res.restoredVersion}，当前 v${res.version}）` : ''}`)
+    } else {
+      const pinned = action === 'pin' ? 1 : 0
+      store.db
+        .prepare('UPDATE units SET status = COALESCE(?, status), pinned = COALESCE(?, pinned), updated_at = ?, lamport = lamport + 1 WHERE id = ?')
+        .run(null, pinned, Date.now(), id)
+      store.logChange('unit', id, 'upsert', { status: undefined, pinned })
+      console.log(`${id}：${action} 完成`)
+    }
   } else {
-    const res = store.updateUnit(id, { content: args.content, track: args.track, kind: args.kind, reason: args.reason ?? 'cli edit', editedBy: 'cli' })
+    const { validateNotWhen, validateCorrects, checkPortability, rememberProjectCwd, combineScanText, scanSecrets, scanInjection } = writerModule
+    let rowMeta = {}
+    try {
+      rowMeta = row.meta ? JSON.parse(row.meta) : {}
+    } catch {
+      rowMeta = {}
+    }
+    if (!rowMeta || typeof rowMeta !== 'object' || Array.isArray(rowMeta)) rowMeta = {}
+    // notWhen / corrects：校验（--notWhen 无值 / --corrects 无值 = 清空）
+    const hasNotWhen = 'notWhen' in args
+    const rawNotWhen = args.notWhen === true ? '' : args.notWhen
+    const nw = hasNotWhen ? validateNotWhen(rawNotWhen) : undefined
+    if (nw && nw.ok === false) {
+      console.error(nw.message)
+      closeDb(db)
+      return 1
+    }
+    const nextNotWhen = nw && nw.ok ? nw.value : undefined
+    const hasCorrects = 'corrects' in args
+    const rawCorrects = args.corrects === true ? '' : args.corrects
+    const cc = hasCorrects ? validateCorrects(store, { fromId: id, targetId: rawCorrects }) : { ok: true, value: undefined }
+    if (!cc.ok) {
+      console.error(cc.message)
+      closeDb(db)
+      return 1
+    }
+    const nextCorrects = hasCorrects ? cc.value : undefined
+    // 编辑正文/notWhen 与工具面同源：正文+summary/title+notWhen 合并扫描
+    const contentTouched = args.content !== undefined && args.content !== null
+    let injectNote = ''
+    if (contentTouched || hasNotWhen) {
+      const scanText = combineScanText({
+        content: contentTouched ? String(args.content) : row.content,
+        summary: rowMeta.summary ?? null,
+        title: rowMeta.title ?? null,
+        notWhen: hasNotWhen ? (nextNotWhen ?? null) : (row.not_when ?? null),
+      })
+      if (scanText.trim() !== '') {
+        const secrets = scanSecrets(scanText)
+        if (!secrets.clean) {
+          console.error(`命中敏感信息（${secrets.hits.map((h) => h.name).join(', ')}），已拒绝改写`)
+          closeDb(db)
+          return 1
+        }
+        const hits = scanInjection(scanText).hits
+        const blocked = hits.filter((h) => h.severity === 'high')
+        if (blocked.length > 0) {
+          console.error(`命中提示注入模式（${blocked.map((h) => h.name).join(', ')}），已拒绝改写`)
+          closeDb(db)
+          return 1
+        }
+        if (hits.length > 0) injectNote = `；提示注入筛查命中 ${hits.map((h) => h.name).join(', ')}（medium）`
+      }
+    }
+    let nextMeta
+    if (contentTouched && 'restoreOverride' in rowMeta) {
+      nextMeta = { ...rowMeta }
+      delete nextMeta.restoreOverride
+    }
+    // 可移植性门禁（结果态）：CLI 的"当前项目"就是进程 cwd
+    const sourceCwd = process.cwd()
+    rememberProjectCwd(store, sourceCwd)
+    const targetTrack = args.track ?? row.track
+    const targetScope = row.scope
+    if (targetScope === 'global' && (targetTrack === 'user' || targetTrack === 'memory')) {
+      const portability = checkPortability({
+        store,
+        texts: {
+          content: contentTouched ? String(args.content) : row.content,
+          summary: rowMeta.summary ?? null,
+          title: rowMeta.title ?? null,
+          notWhen: hasNotWhen ? (nextNotWhen ?? null) : (row.not_when ?? null),
+        },
+        sourceScope: row.scope,
+        sourceCwd,
+        targetTrack,
+        targetScope,
+      })
+      if (!portability.ok) {
+        console.error(`${portability.reason ?? '含来源项目路径，不可跨项目提级'}（条目未改动）`)
+        closeDb(db)
+        return 1
+      }
+    }
+    const res = store.updateUnit(id, {
+      content: contentTouched ? args.content : undefined,
+      track: args.track,
+      kind: args.kind,
+      meta: nextMeta,
+      notWhen: hasNotWhen ? nextNotWhen : undefined,
+      correctsId: hasCorrects ? nextCorrects : undefined,
+      reason: args.reason ?? 'cli edit',
+      editedBy: 'cli',
+    })
     if (!res.ok) {
       console.error(res.message)
       closeDb(db)
       return 1
     }
-    console.log(`${id} 已更新到 v${res.version}（旧版本已留档）`)
+    let correctsNote = ''
+    if (hasCorrects) {
+      try {
+        store.db.prepare("DELETE FROM edges WHERE from_id = ? AND kind = 'corrects'").run(id)
+        if (nextCorrects) store.db.prepare("INSERT OR REPLACE INTO edges (from_id, to_id, kind, weight) VALUES (?, ?, 'corrects', 1)").run(id, nextCorrects)
+      } catch {
+        /* edges 失败不影响条目更新 */
+      }
+      if (nextCorrects) {
+        try {
+          markReviewDirty(store, [nextCorrects], 'corrects')
+        } catch {
+          /* ignore */
+        }
+      }
+      correctsNote = nextCorrects ? `；更正 [mem:${nextCorrects}]` : '；更正关系已清除'
+    }
+    const notWhenNote = hasNotWhen ? (nextNotWhen == null ? '；不适用条件已清空' : '；不适用条件已记录') : ''
+    if (contentTouched || hasNotWhen || hasCorrects) {
+      try {
+        markReviewDirty(store, [id], 'edit')
+      } catch {
+        /* ignore */
+      }
+    }
+    console.log(`${id} 已更新到 v${res.version}（旧版本已留档）${notWhenNote}${correctsNote}${injectNote}`)
   }
   closeDb(db)
   return 0
@@ -567,13 +711,31 @@ function cmdReview(args) {
       // 采纳 project/key 轨时按「当前项目」落 scope（--cwd 优先，缺省用命令所在目录），
       // 与面板一致：不沿用建议产生时那个项目的作用域
       const projectScope = `project:${projectHash(args.cwd ?? process.cwd())}`
-      const res =
-        action === 'approve'
-          ? approveSuggestion({ store, id, overrides: { track: args.track, content: args.content, kind: args.kind }, decidedBy: 'cli', projectScope })
-          : action === 'reject'
-            ? rejectSuggestion({ store, id, reason: args.reason, decidedBy: 'cli' })
-            : archiveSuggestion({ store, id, decidedBy: 'cli' })
-      console.log(res.ok ? `${action} ${id} ✓${res.id ? ` → [mem:${res.id}]` : ''}` : `${action} ${id} ✗ ${res.message}`)
+      const suggestion = store.db.prepare('SELECT kind FROM suggestions WHERE id = ?').get(String(id))
+      const contentOverride = args.content !== undefined ? { content: args.content } : {}
+      let res
+      if (action === 'approve' && suggestion?.kind === 'memory-review') {
+        // 评审建议（P1）：批准应用走 review.js（memory-review → approveReviewSuggestion）
+        res = reviewModule.approveReviewSuggestion({ store, id, overrides: contentOverride, decidedBy: 'cli' })
+      } else if (action === 'approve' && suggestion?.kind === 'memory-abstract') {
+        // 抽象建议（P2）：批准后插入 abstract 并退役源条
+        res = reviewModule.approveAbstractSuggestion({ store, id, overrides: contentOverride, decidedBy: 'cli' })
+      } else {
+        res =
+          action === 'approve'
+            ? approveSuggestion({
+                store,
+                id,
+                overrides: { track: args.track, content: args.content, kind: args.kind },
+                decidedBy: 'cli',
+                projectScope,
+              })
+            : action === 'reject'
+              ? rejectSuggestion({ store, id, reason: args.reason, decidedBy: 'cli' })
+              : archiveSuggestion({ store, id, decidedBy: 'cli' })
+      }
+      const shownId = res.unitId ?? res.id
+      console.log(res.ok ? `${action} ${id} ✓${shownId ? ` → [mem:${shownId}]` : ''}${res.exported && res.content ? `\n${res.content}` : ''}` : `${action} ${id} ✗ ${res.message}`)
     }
   }
   closeDb(db)
@@ -730,7 +892,14 @@ async function cmdEvolve(args) {
       if (step.step === 'reinforce') console.log(`  强化：扫描 ${step.scanned} 条召回记录 → 加权 ${step.boosted} 条，建 coRetrieval 边 ${step.edges}`)
       else if (step.step === 'reconcile') console.log(`  调和：比较 ${step.pairs} 对 → 合并 ${step.merged}，标记冲突 ${step.conflicts}`)
       else if (step.step === 'decay') console.log(`  衰减：扫描 ${step.scanned} 条 → 调整 ${step.decayed}，归档 ${step.archived}`)
-      else if (step.step === 'abstract') console.log(`  抽象：${step.created ?? 0} 条新抽象${step.reason ? `（${step.reason}）` : ''}`)
+      else if (step.step === 'review') {
+        if (step.skipped) console.log(`  评审：跳过（${step.skipped}）`)
+        else if (step.ok === false) console.log(`  评审：失败（${step.message ?? step.reason ?? '未知原因'}）`)
+        else console.log(`  评审：扫描 ${step.scanned ?? 0} 条 → 建议 ${step.suggested ?? 0}，保留 ${step.kept ?? 0}，跳过 ${step.skipped ?? 0}`)
+      } else if (step.step === 'abstract') {
+        if (step.suggested !== undefined) console.log(`  抽象：生成 ${step.suggested ?? 0} 条待确认抽象建议${step.reason ? `（${step.reason}）` : ''}`)
+        else console.log(`  抽象：${step.created ?? 0} 条新抽象${step.reason ? `（${step.reason}）` : ''}`)
+      }
       else console.log(`  ${JSON.stringify(step)}`)
     }
   }

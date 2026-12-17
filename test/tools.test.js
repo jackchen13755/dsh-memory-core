@@ -7,7 +7,7 @@ import { closeDb, migrate, openDb } from '../lib/db.js'
 import { Recall } from '../lib/recall.js'
 import { Store } from '../lib/store.js'
 import { buildTools, scopeForExec } from '../lib/tools.js'
-import { writeMemory } from '../lib/writer.js'
+import { approveSuggestion, writeMemory } from '../lib/writer.js'
 import { compareVersions, SUPPORTED_DSH } from '../lib/host.js'
 
 function fixture() {
@@ -83,6 +83,11 @@ test('mem_search：命中 + 渲染文本 + 证据标记', async () => {
   assert.ok(out.text.includes('[mem:'))
   assert.ok(out.text.includes('mem_get'))
   assert.equal(typeof out.evidence, 'boolean')
+  assert.ok(Array.isArray(out.hits[0].conflicts), 'mem_search 命中带 conflicts 数组')
+  assert.ok(Array.isArray(out.hits[0].correctedBy), 'mem_search 命中带 correctedBy 数组')
+  assert.equal(store.getMeta(`read:count:${out.hits[0].id}`, null), null, 'mem_search 不计 read:count（只有 mem_get 计）')
+  const hitSchema = search.output.schema.properties.hits.items.properties
+  assert.ok('conflicts' in hitSchema && 'correctsFrom' in hitSchema && 'correctedBy' in hitSchema, 'output schema 声明读侧提示字段')
   closeDb(db)
 })
 
@@ -96,6 +101,12 @@ test('mem_get：取全文并累加访问计数；缺失 id 不抛', async () => 
   assert.deepEqual(out.found, [row.id])
   assert.deepEqual(out.missing, ['deadbeef'])
   assert.ok(out.text.includes('figma_read_node_ws'))
+  assert.ok('conflicts' in get.output.schema.properties && 'corrects' in get.output.schema.properties && 'correctedBy' in get.output.schema.properties)
+  assert.ok(Array.isArray(out.conflicts) && Array.isArray(out.corrects) && Array.isArray(out.correctedBy))
+  assert.equal(out.notWhen, null)
+  assert.equal(out.entries[0].id, row.id)
+  const readCount = JSON.parse(store.getMeta(`read:count:${row.id}`, null))
+  assert.equal(readCount.n, 1, 'mem_get 命中后写入 read:count')
   const after = store.getUnit(row.id)
   assert.equal(after.access_count, 1)
   closeDb(db)
@@ -114,6 +125,8 @@ test('mem_status：报出宿主版本与分轨计数', async () => {
   assert.equal(out.counts.units, 2)
   assert.equal(out.host.version, '0.1.5-rc.1')
   assert.ok(out.text.includes('分轨'))
+  assert.ok(out.purifier && typeof out.purifier === 'object', 'mem_status 带 purifier 提纯仪表')
+  assert.ok(out.text.split('\n').some((l) => l.startsWith('提纯：')), '文本新增一行提纯摘要')
   closeDb(db)
 })
 
@@ -148,5 +161,72 @@ test('输出契约：每个工具 execute 的返回字段必须都在 output.sch
     checked += 1
   }
   assert.ok(checked >= 2, `应至少校验 2 个无参工具，实际 ${checked}`)
+  closeDb(db)
+})
+
+test('mem_review（allowModelDecide）：模型批准显式传 decidedBy=model；fallback 对 memory-review/memory-abstract 必须拒绝', async () => {
+  const { db, store, recall } = fixture()
+  const runtime = {
+    writer: {
+      writeMemory: (a) => writeMemory({ store, recall, ...a }),
+      approveSuggestion: (a) => approveSuggestion({ store, ...a }),
+    },
+  }
+  const config = { review: { allowModelDecide: true } }
+  const reviewTool = buildTools({ store, recall, host: {}, config, runtime }).find((t) => t.name === 'mem_review')
+  const exec = { agent: { session: { id: 's-review', header: { cwd: null } } } }
+
+  // ① runtime.approveSuggestion 存在：调用必须带 decidedBy:'model'
+  const queued = writeMemory({ store, recall, cwd: null, input: { content: '模型批准审计用规则条目。', track: 'memory', kind: 'rule' } })
+  let captured = null
+  runtime.approveSuggestion = (a) => {
+    captured = a
+    return { ok: true, id: a.id }
+  }
+  const viaRuntime = await reviewTool.execute({ action: 'approve', id: queued.id }, exec)
+  assert.equal(viaRuntime.text, `approve ${queued.id} 完成`)
+  assert.ok(captured, '应调用 runtime.approveSuggestion')
+  assert.equal(captured.decidedBy, 'model', '模型批准必须显式标 decidedBy=model')
+  assert.equal(captured.sessionId, 's-review')
+  delete runtime.approveSuggestion
+
+  // ② fallback（无 runtime.approveSuggestion）：review / abstract 建议必须拒绝，不得落 writer.approveSuggestion
+  const unitsBefore = store.counts().units
+  store.insertSuggestion({
+    id: 'fallback-review-1',
+    kind: 'memory-review',
+    target: 'memory',
+    payload: {
+      unitId: 'deadbeef',
+      sourceId: 'deadbeef',
+      verdict: 'rewrite',
+      reason: 'fallback 测试',
+      proposed: { content: '不应被普通 writer 写入的正文。' },
+      content: '不应被普通 writer 写入的正文。',
+      track: 'memory',
+      scope: 'global',
+      kind: 'rule',
+      baseVersion: 1,
+      baseHash: 'x',
+    },
+  })
+  store.insertSuggestion({
+    id: 'fallback-abstract-1',
+    kind: 'memory-abstract',
+    target: 'memory',
+    payload: { content: '不应被普通 writer 写入的抽象正文。', proposed: { content: '不应被普通 writer 写入的抽象正文。' }, sources: [{ id: 's1' }] },
+  })
+  for (const id of ['fallback-review-1', 'fallback-abstract-1']) {
+    const res = await reviewTool.execute({ action: 'approve', id }, exec)
+    assert.match(res.text, /拒绝批准|未装配/, `fallback 应拒绝 ${id}：${res.text}`)
+    assert.equal(store.db.prepare('SELECT status FROM suggestions WHERE id = ?').get(id).status, 'pending', '拒绝后建议保持 pending')
+  }
+  assert.equal(store.counts().units, unitsBefore, 'fallback 拒绝不得 insertUnit')
+
+  // ③ fallback 对普通 memory 建议仍可用，且 decided_by=model
+  const res = await reviewTool.execute({ action: 'approve', id: queued.id }, exec)
+  assert.equal(res.text, `approve ${queued.id} 完成`)
+  assert.equal(store.db.prepare('SELECT decided_by, status FROM suggestions WHERE id = ?').get(queued.id).decided_by, 'model')
+  assert.equal(store.db.prepare('SELECT status FROM suggestions WHERE id = ?').get(queued.id).status, 'approved')
   closeDb(db)
 })

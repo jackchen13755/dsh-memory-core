@@ -219,3 +219,15 @@ test('mem_update 的 schema 也声明 occurredAt（工具面对称，可选）',
   assert.equal(schemaError(update.parameters, { id: 'x', occurredAt: '2026-01-02' }), null)
   closeDb(db)
 })
+
+test('mem_write / mem_update 的 schema 声明提纯参数（notWhen / corrects / version）', () => {
+  const { db, write, update } = fixture()
+  assert.ok('notWhen' in write.parameters.properties)
+  assert.ok('corrects' in write.parameters.properties)
+  assert.ok('notWhen' in update.parameters.properties)
+  assert.ok('corrects' in update.parameters.properties)
+  assert.equal(update.parameters.properties.version.type, 'integer')
+  assert.equal(schemaError(write.parameters, { content: 'a', notWhen: '仅当旧版' }), null)
+  assert.equal(schemaError(update.parameters, { id: 'x', notWhen: null, corrects: null, version: 1 }), null)
+  closeDb(db)
+})
